@@ -9,6 +9,87 @@ function playerFor(h) {
   return { setAd: value => { ad = value; } };
 }
 
+test("copied input timing includes trusted pointer and delegated click processing before Play", async () => {
+  const h = createHarness({ hostname: "www.youtube.com", pathname: "/watch", search: "?v=one", debug: true });
+  playerFor(h);
+  await assert.rejects(h.video.play(), { name: "NotAllowedError" });
+  h.advanceTime(10);
+  const pointer = trustedPlayerPointer(h.video);
+  let timestampReads = 0;
+  Object.defineProperty(pointer, "timeStamp", { get() { timestampReads++; return 1; } });
+  h.windowTarget.dispatchEvent(pointer);
+  h.windowTarget.dispatchEvent(trustedPlayerClick(h.video));
+  await h.video.play();
+  const text = copiedConsoleText(h.consoleEntries);
+  assert.match(text, /gesture kind=pointerdown .*atMs=\d+.*eventAtMs=1.*inputQueueMs=\d+.*inputHandlingMs=\d+/);
+  assert.match(text, /delegated click .*atMs=\d+.*eventAtMs=unknown.*inputQueueMs=unknown/);
+  assert.equal(h.video.playCalls, 1);
+  assert.equal(h.video.pauseCalls, 0);
+  assert.equal(timestampReads, 1);
+});
+
+test("a trusted resume after a long pause opens fresh bounded diagnostics without renewing playback permission", async () => {
+  const h = createHarness({ hostname: "www.youtube.com", pathname: "/watch", search: "?v=one", debug: true });
+  playerFor(h);
+  await assert.rejects(h.video.play(), { name: "NotAllowedError" });
+  h.advanceTime(10);
+  h.windowTarget.dispatchEvent(trustedPlayerPointer(h.video));
+  await h.video.play();
+  h.video.pause();
+  h.advanceTime(6000);
+  h.windowTarget.dispatchEvent(trustedPlayerPointer(h.video));
+  h.windowTarget.dispatchEvent(trustedPlayerClick(h.video));
+  await h.video.play();
+  assert.equal(h.video.playCalls, 2);
+  assert.equal(h.video.pauseCalls, 1);
+  const text = copiedConsoleText(h.consoleEntries);
+  assert.equal((text.match(/YouTube media observation hooks=/g) || []).length, 2);
+  assert.match(text, /manual play result.*reason=authorized-controller-play.*nativeAtMs=\d+.*requestToNativeMs=\d+/);
+  for (let i = 0; i < 12; i++) await h.video.play();
+  assert.equal((copiedConsoleText(h.consoleEntries).match(/YouTube media observation hooks=/g) || []).length, 2);
+});
+
+test("Debug off never reads input timestamps or frame APIs, and unrelated input never opens a resume window", async () => {
+  const h = createHarness({ hostname: "www.youtube.com", pathname: "/watch", search: "?v=one", debug: false });
+  playerFor(h);
+  let reads = 0;
+  Object.defineProperty(h.video, "requestVideoFrameCallback", { get() { reads++; throw new Error("private-frame-getter"); } });
+  const pointer = trustedPlayerPointer(h.video);
+  Object.defineProperty(pointer, "timeStamp", { get() { reads++; throw new Error("private-input-getter"); } });
+  await assert.rejects(h.video.play(), { name: "NotAllowedError" });
+  h.advanceTime(10);
+  h.windowTarget.dispatchEvent(pointer);
+  await h.video.play();
+  assert.equal(reads, 0);
+  assert.equal(h.consoleEntries.length, 0);
+  h.windowTarget.dispatchEvent(new FakeCustomEvent("ytap-config", { detail: { debug: true } }));
+  h.video.pause();
+  h.advanceTime(6000);
+  h.windowTarget.dispatchEvent({ ...trustedPlayerPointer(h.video), target: h.document.body, composedPath: () => [h.document.body] });
+  await h.video.play();
+  assert.doesNotMatch(copiedConsoleText(h.consoleEntries), /YouTube media observation hooks=/);
+  assert.equal(h.video.playCalls, 2);
+  assert.equal(reads, 0);
+});
+
+test("a delayed controller resume is observed without extending the playback gesture window", async () => {
+  const h = createHarness({ hostname: "www.youtube.com", pathname: "/watch", search: "?v=one", debug: true });
+  playerFor(h);
+  await assert.rejects(h.video.play(), { name: "NotAllowedError" });
+  h.advanceTime(10);
+  h.windowTarget.dispatchEvent(trustedPlayerPointer(h.video));
+  await h.video.play();
+  h.video.pause();
+  h.advanceTime(6000);
+  h.windowTarget.dispatchEvent(trustedPlayerPointer(h.video));
+  h.windowTarget.dispatchEvent(trustedPlayerClick(h.video));
+  h.advanceTime(2500);
+  await h.video.play();
+  assert.equal((copiedConsoleText(h.consoleEntries).match(/YouTube media observation hooks=/g) || []).length, 2);
+  assert.equal(h.video.playCalls, 2);
+  assert.equal(h.video.pauseCalls, 1);
+});
+
 test("copied YouTube source events retain ad, content and resource-selection evidence", () => {
   const h = createHarness({ hostname: "www.youtube.com", pathname: "/watch", search: "?v=one", debug: true });
   const player = playerFor(h);

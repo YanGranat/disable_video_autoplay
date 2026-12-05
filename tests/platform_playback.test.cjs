@@ -15,6 +15,19 @@ test("configuration diagnostics identify inherited owner resolution without expo
   assert.equal(quiet.consoleEntries.length, 0);
 });
 
+test("blocked Twitch autoplay does not operate player controls before user input", async () => {
+  const h = createHarness();
+  const control = new FakeTwitchControl(h.windowTarget, "pause");
+  let clicks = 0;
+  h.setTwitchControl(control);
+  h.windowTarget.addEventListener("click", () => { clicks++; });
+  await h.video.play();
+  await Promise.resolve();
+  assert.equal(h.video.playCalls, 0);
+  assert.equal(h.video.paused, true);
+  assert.equal(clicks, 0, "autoplay blocking must not click the controller's Pause button");
+});
+
 test("Twitch and Kick controller ownership and route permissions", async () => {
   const { video, windowTarget, location } = createHarness();
   await Promise.resolve();
@@ -77,35 +90,6 @@ test("Twitch and Kick controller ownership and route permissions", async () => {
   await new Promise((resolve) => setTimeout(resolve, 180));
   assert.equal(twitchRetryCancelled.video.paused, true, "a newer user gesture must cancel the pending Twitch start retry");
   assert.equal(twitchRetryCancelled.video.playCalls, 1, "cancelled Twitch recovery must not add a native retry");
-
-  const twitchUiSync = createHarness();
-  const twitchUiControl = new FakeTwitchControl(twitchUiSync.windowTarget, "pause");
-  twitchUiSync.setTwitchControl(twitchUiControl);
-  let twitchUiState = "playing";
-  twitchUiSync.windowTarget.addEventListener("click", (event) => {
-    if (event.target !== twitchUiControl) return;
-    if (twitchUiState === "playing") {
-      twitchUiState = "paused";
-      twitchUiControl.action = "play";
-      twitchUiSync.video.pause();
-      return;
-    }
-    twitchUiState = "playing";
-    twitchUiControl.action = "pause";
-    twitchUiSync.video.play();
-  });
-
-  await twitchUiSync.video.play();
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(twitchUiSync.video.paused, true, "Twitch autoplay must stay paused while controller UI is synchronized");
-  assert.equal(twitchUiState, "paused", "blocked Twitch autoplay must synchronize the controller to paused state");
-  assert.equal(twitchUiControl.action, "play", "paused Twitch UI must show the Play action");
-
-  twitchUiSync.windowTarget.dispatchEvent(trustedControlEvent("pointerdown", twitchUiControl));
-  twitchUiSync.windowTarget.dispatchEvent(trustedControlEvent("click", twitchUiControl));
-  await new Promise((resolve) => setTimeout(resolve, 160));
-  assert.equal(twitchUiState, "playing", "first trusted Twitch control click must switch the controller to playing");
-  assert.equal(twitchUiSync.video.paused, false, "first trusted Twitch control click must start the stream");
 
   const twitchRecovery = createHarness();
   const blockedRecoveryPlay = twitchRecovery.video.play();

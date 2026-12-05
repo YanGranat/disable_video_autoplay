@@ -153,3 +153,4 @@ that exact artifact instead of the checkout.
 2. Turn off the master switch or the dedicated Twitch/Kick switch for that site. Switching tabs must no longer pause or resume its video.
 3. Pause manually before hiding the tab. Returning must leave the video paused, with or without **Pause when tab is hidden** enabled.
 4. Repeat with multiple videos, a channel exception, and a source or route change while hidden. Resume only the same manually started video actually paused by the extension; do not resume replaced or automatically started media.
+5. Enter picture-in-picture with a playing video, then switch tabs. The floating video must keep playing; any other covered video still follows the visibility settings. Repeat with **Ignore miniplayer / PiP** off.

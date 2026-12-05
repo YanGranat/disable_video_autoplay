@@ -46,7 +46,7 @@ function createHarness({
   channelHref = null,
 } = {}) {
   const windowTarget = new FakeEventTarget();
-  windowTarget.top = windowTarget;
+  windowTarget.top = ancestorOrigins.length ? {} : windowTarget;
 
   const commands = [];
   const logs = [];
@@ -486,4 +486,25 @@ test("a generic site exception follows the top-level website into embedded media
   const h = createHarness({ hostname: "player.example", pathname: "/embed", search: "", referrer: "https://excluded.example/page", ancestorOrigins: ["https://excluded.example"], settings: { siteExclusions: ["excluded.example"] } });
   await settle();
   assert.equal(lastScopeCommand(h.commands), "ytap-disarm");
+});
+
+test("an explicit top-level site exception overrides dedicated embed coverage without sending rules to MAIN", async () => {
+  for (const [hostname, pathname] of [["www.youtube.com", "/embed/example"], ["player.twitch.tv", "/"], ["player.kick.com", "/example"]]) {
+    const h = createHarness({ hostname, pathname, search: "", ancestorOrigins: ["https://middle.example", "https://sub.excluded.example"],
+      settings: { applyToTwitch: true, applyToKick: true, siteExclusions: ["excluded.example"], debug: true } });
+    await settle();
+    assert.equal(lastScopeCommand(h.commands), "ytap-disarm", hostname);
+    const config = () => h.commands.filter(({ type }) => type === "ytap-config").at(-1).detail;
+    assert.equal(config().embeddingSiteExcluded, true, hostname);
+    assert.doesNotMatch(JSON.stringify(config()), /excluded\.example|siteExclusions|siteLibrary/);
+    h.changeSettings({ siteExclusions: [], applyToOtherSites: false });
+    await settle();
+    assert.equal(lastScopeCommand(h.commands), "ytap-arm", "turning off generic blocking must not exempt dedicated embeds");
+    assert.equal(config().embeddingSiteExcluded, false, hostname);
+    const resumeCount = h.commands.filter(({ type }) => type === "ytap-resume").length;
+    h.changeSettings({ siteExclusions: ["excluded.example"] });
+    await settle();
+    assert.equal(lastScopeCommand(h.commands), "ytap-disarm", hostname);
+    assert.equal(h.commands.filter(({ type }) => type === "ytap-resume").length, resumeCount, "settings changes must not issue Play");
+  }
 });

@@ -1,6 +1,37 @@
 /* global YTAPSettings */
 /* exported YTAPChannelInput */
 const YTAPChannelInput = (() => {
+  const MAX_RESPONSE_BYTES = 5_000_000;
+
+  async function readChannelHtml(response) {
+    const length = response.headers.get("content-length");
+    if (length !== null && /^\d+$/.test(length) && Number(length) > MAX_RESPONSE_BYTES) {
+      response.body?.cancel().catch(() => {});
+      throw new Error("channel-response-too-large");
+    }
+    if (!response.body) throw new Error("channel-unavailable");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const parts = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_RESPONSE_BYTES) {
+          reader.cancel().catch(() => {});
+          throw new Error("channel-response-too-large");
+        }
+        parts.push(decoder.decode(value, { stream: true }));
+      }
+      parts.push(decoder.decode());
+      return parts.join("");
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   function fromHtml(html) {
     // Read data as text; do not create a document that could load subresources.
     for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
@@ -30,8 +61,7 @@ const YTAPChannelInput = (() => {
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok || !YTAPSettings.normalizeChannel(response.url)) throw new Error("channel-unavailable");
-    const html = await response.text();
-    if (html.length > 5_000_000) throw new Error("channel-response-too-large");
+    const html = await readChannelHtml(response);
     const result = fromHtml(html);
     if (!result) throw new Error("channel-unavailable");
     return result;

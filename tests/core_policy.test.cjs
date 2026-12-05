@@ -61,6 +61,8 @@ test("settings have one immutable owner and expose only playback flags to MAIN",
   const result = settings.toMainConfig(stored, false);
   assert.equal(result.applyToOtherSites, false, "top-frame library coverage is supplied by the runtime");
   assert.equal(result.settingsReady, true);
+  assert.equal(result.embeddingSiteExcluded, false);
+  assert.equal(settings.toMainConfig(stored, false, true).embeddingSiteExcluded, true);
   assert.deepEqual(Object.keys(result).sort(), [...settings.mainKeys, "settingsReady", "debug"].sort());
   assert.equal(JSON.stringify(result).includes("private"), false);
   const instance = { ...settings.mainDefaults };
@@ -94,6 +96,14 @@ test("coverage preserves startup, master switch and independent platform setting
     for (const enabled of [false, true]) {
       assert.equal(policy.coverage(config({ [flag]: enabled }), page).armed, enabled);
     }
+  }
+});
+
+test("an embedding-site exception never overrides top-level dedicated coverage", () => {
+  for (const platform of ["youtube", "twitch", "kick"]) {
+    const options = config({ applyToTwitch: true, applyToKick: true, embeddingSiteExcluded: true });
+    assert.equal(policy.coverage(options, { ...watch, platform, embedded: true }).armed, false, platform);
+    assert.equal(policy.coverage(options, { ...watch, platform, embedded: false }).armed, true, platform);
   }
 });
 

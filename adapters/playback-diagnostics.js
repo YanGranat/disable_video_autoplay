@@ -38,6 +38,7 @@ const YTAPPlaybackDiagnostics = Object.freeze({
           `navigationFinishes=${window.navigationFinishes}`, `navigationFinishMs=${window.navigationFinishMs ?? "unknown"}`,
           `configUpdates=${window.configUpdates}`,
           `waiting=${window.waiting}`, `stalled=${window.stalled}`, `errors=${window.errors}`,
+          `frameSamples=${window.frameSamples}`, `frameStatus=${window.frameStatus}`,
           `tracingAvailable=${window.start.tracing === true}`, `eventsObserved=${window.events > 0}`);
       } catch {}
     }
@@ -47,6 +48,7 @@ const YTAPPlaybackDiagnostics = Object.freeze({
       active = null;
       if (timer !== null) clearTimeout(timer);
       timer = null;
+      if (previous) stopFrames(previous);
       observer?.disconnect();
       observer = null;
       for (const restore of restores.splice(0).reverse()) restore();
@@ -58,6 +60,70 @@ const YTAPPlaybackDiagnostics = Object.freeze({
       if (!active || active.video !== video) return null;
       if (now() - active.at >= 5000 || !video.isConnected) { reset(video.isConnected ? "expired" : "disconnected"); return null; }
       return active;
+    }
+
+    function stopFrames(window) {
+      window.framesCancelled = true;
+      for (const handle of window.frameTimers.splice(0)) clearTimeout(handle);
+      if (window.frameHandle !== null) {
+        try { window.video.cancelVideoFrameCallback(window.frameHandle); } catch {}
+        window.frameHandle = null;
+      }
+    }
+
+    function requestFrame(window) {
+      if (active !== window || window.framesCancelled || !current(window.video) || window.frameHandle !== null || window.frameSamples >= 3) return;
+      try {
+        window.frameHandle = window.video.requestVideoFrameCallback((_callbackAt, metadata) => {
+          if (active !== window || window.framesCancelled || !current(window.video)) return;
+          window.frameHandle = null;
+          try {
+            const at = now();
+            const number = value => Number.isFinite(value) ? Math.round(value) : "unknown";
+            const count = value => Number.isSafeInteger(value) && value >= 0 ? value : "unknown";
+            let quality;
+            try { quality = window.video.getVideoPlaybackQuality?.(); } catch {}
+            const currentTime = window.video.currentTime;
+            const playbackRate = window.video.playbackRate;
+            const { mediaTime, expectedDisplayTime, processingDuration, presentedFrames } = metadata || {};
+            // The shared media timeline is not a measurement of the audio device clock.
+            const hidden = readContext(window.video).hidden;
+            const intentAt = window.start.intentAt;
+            const intentAge = Number.isFinite(intentAt) ? window.nativeAt - intentAt : NaN;
+            window.frameSamples++;
+            window.frameStatus = "observed";
+            emit("YouTube frame sample", `sample=${window.frameSamples}`,
+              `nativeToCallbackMs=${number(at - window.nativeAt)}`,
+              `intentToNativeMs=${Number.isFinite(intentAt) && intentAt > 0 && intentAge >= 0 && intentAge <= 5000 ? number(intentAge) : "unknown"}`,
+              `nativeToPlayingMs=${number(window.playingAt - window.nativeAt)}`,
+              `mediaClockMinusFrameMs=${Number.isFinite(mediaTime) && Number.isFinite(currentTime) ? number((currentTime - mediaTime) * 1000) : "unknown"}`,
+              `callbackLateMs=${Number.isFinite(expectedDisplayTime) ? number(at - expectedDisplayTime) : "unknown"}`,
+              `decoderMs=${Number.isFinite(processingDuration) ? number(processingDuration * 1000) : "unknown"}`,
+              `totalFrames=${count(quality?.totalVideoFrames)}`, `droppedFrames=${count(quality?.droppedVideoFrames)}`,
+              `presentedFrames=${count(presentedFrames)}`, `hidden=${typeof hidden === "boolean" ? hidden : "unknown"}`,
+              `playbackRate=${Number.isFinite(playbackRate) ? playbackRate : "unknown"}`, ...snapshot(window.video));
+          } catch { window.frameStatus = "error"; }
+        });
+      } catch { window.frameStatus = "error"; }
+    }
+
+    function observeFrames(window) {
+      if (window.framesStarted || window.nativeAt === null) return;
+      window.framesStarted = true;
+      window.playingAt = now();
+      try {
+        if (typeof window.video.requestVideoFrameCallback !== "function" || typeof window.video.cancelVideoFrameCallback !== "function") {
+          window.frameStatus = "unsupported";
+          return;
+        }
+        window.frameStatus = "pending";
+        requestFrame(window);
+        for (const delay of [1000, 3000]) {
+          const handle = setTimeout(() => requestFrame(window), delay);
+          handle?.unref?.();
+          window.frameTimers.push(handle);
+        }
+      } catch { window.frameStatus = "error"; }
     }
 
     // Keep script locations opaque; never export URLs, function names or stacks.
@@ -116,8 +182,9 @@ const YTAPPlaybackDiagnostics = Object.freeze({
       } catch {}
     }
 
-    function operation(video, name, value) {
+    function operation(video, name, value, owner = active) {
       try {
+        if (active !== owner) return;
         const window = current(video);
         if (!window) return;
         const sourceWrite = ["src-set", "srcObject-set", "setAttribute", "removeAttribute"].includes(name);
@@ -152,18 +219,21 @@ const YTAPPlaybackDiagnostics = Object.freeze({
         waiting: 0, stalled: 0, errors: 0, pendingStart: false, pendingReset: false,
         navigationFinishes: 0, navigationFinishMs: null, configUpdates: 0,
         reportedRestart: false, lastSource: "", actions: { intervention: 0, source: 0, play: 0, visibility: 0 },
+        nativeAt: null, playingAt: null, framesStarted: false, frameSamples: 0,
+        frameStatus: "not-started", frameHandle: null, frameTimers: [], framesCancelled: false,
       };
       active.lastSource = active.start.sourceId;
+      const owner = active;
       const installed = [];
       for (const key of ["load", "pause"]) {
         if (replace(mediaPrototype, key, "value", original => function (...args) {
-          operation(this, key);
+          operation(this, key, undefined, owner);
           return Reflect.apply(original, this, args);
         })) installed.push(key);
       }
       for (const key of ["src", "srcObject"]) {
         if (replace(mediaPrototype, key, "set", original => function (...args) {
-          operation(this, `${key}-set`, args[0]);
+          operation(this, `${key}-set`, args[0], owner);
           return Reflect.apply(original, this, args);
         })) installed.push(key);
       }
@@ -171,7 +241,7 @@ const YTAPPlaybackDiagnostics = Object.freeze({
         if (replace(elementPrototype, key, "value", original => function (...args) {
           // Do not coerce attribute names twice: custom coercion can have effects.
           if (typeof args[0] === "string" && args[0].toLowerCase() === "src") {
-            operation(this, key, key === "setAttribute" ? args[1] : undefined);
+            operation(this, key, key === "setAttribute" ? args[1] : undefined, owner);
           }
           return Reflect.apply(original, this, args);
         })) installed.push(key);
@@ -192,6 +262,12 @@ const YTAPPlaybackDiagnostics = Object.freeze({
 
     return Object.freeze({
       begin(video, initialRequest = false) { try { begin(video, initialRequest); } catch { reset(); } },
+      recordNativePlay(video, at) {
+        try {
+          const window = current(video);
+          if (window && window.nativeAt === null && Number.isFinite(at)) window.nativeAt = at;
+        } catch {}
+      },
       recordPlay(video, decision) {
         try {
           const window = current(video);
@@ -229,12 +305,13 @@ const YTAPPlaybackDiagnostics = Object.freeze({
             window.lastSource = sourceId;
           }
           if (event === "play") { window.playEvents++; window.pendingStart = true; }
-          if (event === "pause") window.pauseEvents++;
+          if (event === "pause") { window.pauseEvents++; stopFrames(window); }
           if (event === "emptied") { window.resets++; window.pendingReset = window.starts > 0; }
           if (event === "waiting") window.waiting++;
           if (event === "stalled") window.stalled++;
           if (event === "error") window.errors++;
           if (event === "playing") {
+            observeFrames(window);
             window.playingEvents++;
             if (window.pendingStart || !window.starts || window.pendingReset) window.starts++;
             window.pendingStart = false;

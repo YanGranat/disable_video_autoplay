@@ -160,6 +160,7 @@ function createHarness({
   stopInsteadOfPause = false,
   pauseOnHidden = false,
   resumeOnVisible = false,
+  ignoreMiniplayer = true,
   hostname = "www.twitch.tv",
   pathname = "/channel-a",
   search = "",
@@ -273,6 +274,7 @@ function createHarness({
         stopInsteadOfPause,
         pauseOnHidden,
         resumeOnVisible,
+        ignoreMiniplayer,
         debug,
       },
     }));

@@ -3,14 +3,18 @@ const vm = require("node:vm");
 const { test } = require("node:test");
 const { runScripts } = require("./load_scripts.cjs");
 
-function harness() {
+function harness(responseFactory) {
   const requests = [];
   let ok = true;
   let vanity = "https://www.youtube.com/@example";
   let canonical = "https://www.youtube.com/channel/UCEXAMPLE";
   const html = () => `<script>var ytInitialData = ${JSON.stringify({ metadata: { channelMetadataRenderer: { vanityChannelUrl: vanity } } })};</script><link rel="canonical" href="${canonical}"><img src="https://assets.example/image.png">`;
-  const context = vm.createContext({ URL, AbortSignal,
-    fetch: async (url, options) => { requests.push({ url, options }); return { ok, url, text: async () => html() }; },
+  const context = vm.createContext({ URL, AbortSignal, TextDecoder,
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      const response = responseFactory ? responseFactory() : new Response(html());
+      return { ok, url, headers: response.headers, body: response.body, text: () => response.text() };
+    },
   });
   runScripts(context, ["vendor/domain-parser.js", "core/site-context.js", "core/settings.js", "adapters/channel-input.js"]);
   const adapter = vm.runInContext("YTAPChannelInput", context);
@@ -53,4 +57,52 @@ test("a consent redirect is not accepted as a channel and does not require cooki
   assert.equal(requests[0].credentials, "omit");
   assert.equal(await adapter.resolve("@example"), "/@example");
   assert.equal(requests.length, 1, "direct handles must remain usable without a network lookup");
+});
+
+test("an oversized declared response is cancelled before reading its body", async () => {
+  let reads = 0;
+  let cancelled = false;
+  const h = harness(() => ({
+    headers: new Headers({ "Content-Length": "5000001" }),
+    body: { getReader() { reads++; throw new Error("unexpected read"); }, async cancel() { cancelled = true; } },
+    async text() { reads++; return ""; },
+  }));
+  await assert.rejects(h.adapter.resolve("youtube.com/c/example"), /channel-response-too-large/);
+  assert.equal(reads, 0);
+  assert.equal(cancelled, true);
+});
+
+test("the decoded response is bounded by bytes even without a truthful content length", async () => {
+  for (const headers of [{}, { "Content-Length": "20" }]) {
+    let cancelled = false;
+    let pulled = 0;
+    const chunk = new TextEncoder().encode("é".repeat(300000));
+    const body = new ReadableStream({
+      pull(controller) {
+        pulled++;
+        if (pulled > 20) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    const h = harness(() => new Response(body, { headers }));
+    await assert.rejects(h.adapter.resolve("youtube.com/c/example"), /channel-response-too-large/);
+    assert.equal(pulled, 9, "stop after the first chunk crossing the byte limit");
+    assert.equal(cancelled, true);
+    assert.equal(body.locked, false);
+  }
+});
+
+test("legacy lookup decodes UTF-8 split across response chunks", async () => {
+  const html = '<link rel="canonical" href="https://www.youtube.com/@café">';
+  const bytes = new TextEncoder().encode(html);
+  const split = bytes.indexOf(0xc3) + 1;
+  const body = new ReadableStream({ start(controller) {
+    controller.enqueue(bytes.slice(0, split));
+    controller.enqueue(bytes.slice(split));
+    controller.close();
+  } });
+  const h = harness(() => new Response(body));
+  assert.equal(await h.adapter.resolve("youtube.com/c/example"), "/@caf%c3%a9");
+  assert.equal(body.locked, false);
 });

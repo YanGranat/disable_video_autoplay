@@ -195,7 +195,7 @@ async function createHarness(basename, stored = {}, browserLanguage = "en") {
     extension: { getViews: () => optionViews },
   };
   const context = vm.createContext({
-    document, chrome, URL, AbortSignal, TextEncoder, location, window: { addEventListener() {} }, navigator: { locks: lockManagers.get(stored) }, HTMLElement: FakeElement, Node: FakeElement,
+    document, chrome, URL, AbortSignal, TextEncoder, TextDecoder, location, window: { addEventListener() {} }, navigator: { locks: lockManagers.get(stored) }, HTMLElement: FakeElement, Node: FakeElement,
     requestAnimationFrame: callback => callback(),
     fetch: async (url) => {
       channelRequests.push(url);
@@ -546,7 +546,8 @@ test("channel lookup admits one request, keeps a newer draft and releases busy s
   await ui.key("newItem", "Enter");
   assert.equal(ui.channelRequests.length, 1);
   await ui.input("newItem", "@newdraft");
-  ui.pendingChannels[0]({ ok: true, url: "https://www.youtube.com/c/example", text: async () => '<link rel="canonical" href="https://www.youtube.com/@resolved">' });
+  const response = new Response('<link rel="canonical" href="https://www.youtube.com/@resolved">');
+  ui.pendingChannels[0]({ ok: true, url: "https://www.youtube.com/c/example", headers: response.headers, body: response.body });
   await first;
   assert.deepEqual(stored.allowlist, ["/@resolved"]);
   assert.equal(ui.elements.get("newItem").value, "@newdraft");

@@ -43,7 +43,7 @@ const YTAPVisibilityPlayback = Object.freeze({
         cancel();
         if (!config.pauseOnHidden) return;
         for (const video of document.querySelectorAll("video")) {
-          if (video.paused || video.isConnected === false || !isMainVideo(video)) continue;
+          if (video.paused || video.isConnected === false || document.pictureInPictureElement === video || !isMainVideo(video)) continue;
           if (sameScope(manualStarts.get(video), scope)) {
             pendingPauses.set(video, { ...scope, source: sourceState(video), expectPause: true });
           }

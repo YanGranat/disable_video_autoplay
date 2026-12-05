@@ -336,3 +336,24 @@ test("generic player recovery, source restoration and visibility scope", async (
   coveredVisibility.document.dispatchEvent({ type: "visibilitychange" });
   assert.equal(coveredVisibility.video.paused, false, "covered user-started media must still resume when its tab becomes visible");
 });
+
+test("tab visibility leaves active Picture-in-Picture playing independently of autoplay exceptions", () => {
+  for (const [hostname, pathname] of [["video.example", "/watch"], ["www.twitch.tv", "/channel-a"],
+    ["kick.com", "/channel-a"], ["www.youtube.com", "/watch"]]) {
+    for (const ignoreMiniplayer of [false, true]) {
+      const h = createHarness({ hostname, pathname, pauseOnHidden: true, resumeOnVisible: true, ignoreMiniplayer });
+      // Setup an already-playing video, without coupling visibility to gesture admission.
+      h.video.paused = false;
+      assert.equal(h.video.paused, false, hostname);
+      h.document.pictureInPictureElement = h.video;
+      const before = { play: h.video.playCalls, pause: h.video.pauseCalls };
+      h.document.hidden = true;
+      h.document.dispatchEvent({ type: "visibilitychange" });
+      assert.equal(h.video.paused, false, hostname);
+      assert.equal(h.video.pauseCalls, before.pause, hostname);
+      h.document.hidden = false;
+      h.document.dispatchEvent({ type: "visibilitychange" });
+      assert.equal(h.video.playCalls, before.play, hostname);
+    }
+  }
+});

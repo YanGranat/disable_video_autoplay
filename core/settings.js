@@ -45,6 +45,7 @@ const YTAPSettings = (() => {
     "applyToTwitch",
     "applyToKick",
     "applyToOtherSites",
+    "embeddingSiteExcluded",
     "stopInsteadOfPause",
     "ignoreMiniplayer",
     "pauseOnHidden",
@@ -53,6 +54,7 @@ const YTAPSettings = (() => {
   const mainDefaults = Object.freeze({
     settingsReady: false,
     ...Object.fromEntries(mainKeys.map((key) => [key, DEFAULTS[key]])),
+    embeddingSiteExcluded: false,
   });
 
   function normalizeChannel(s) {
@@ -84,7 +86,7 @@ const YTAPSettings = (() => {
 
   // The page receives only playback flags, never the stored site/channel lists.
   // Preserve the existing coercion rules for missing or legacy setting values.
-  function toMainConfig(settings, otherSitesAllowed) {
+  function toMainConfig(settings, otherSitesAllowed, embeddingSiteExcluded = false) {
     return {
       settingsReady: true,
       enabled: !!settings.enabled,
@@ -95,6 +97,7 @@ const YTAPSettings = (() => {
       applyToTwitch: !!settings.applyToTwitch,
       applyToKick: !!settings.applyToKick,
       applyToOtherSites: otherSitesAllowed,
+      embeddingSiteExcluded,
       applyToEmbedded: settings.applyToEmbedded !== false,
       applyToPlaylists: !!settings.applyToPlaylists,
       stopInsteadOfPause: !!settings.stopInsteadOfPause,

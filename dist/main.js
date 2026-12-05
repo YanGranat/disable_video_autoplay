@@ -73,6 +73,7 @@ const YTAPSettings = (() => {
     "applyToTwitch",
     "applyToKick",
     "applyToOtherSites",
+    "embeddingSiteExcluded",
     "stopInsteadOfPause",
     "ignoreMiniplayer",
     "pauseOnHidden",
@@ -81,6 +82,7 @@ const YTAPSettings = (() => {
   const mainDefaults = Object.freeze({
     settingsReady: false,
     ...Object.fromEntries(mainKeys.map((key) => [key, DEFAULTS[key]])),
+    embeddingSiteExcluded: false,
   });
 
   function normalizeChannel(s) {
@@ -112,7 +114,7 @@ const YTAPSettings = (() => {
 
   // The page receives only playback flags, never the stored site/channel lists.
   // Preserve the existing coercion rules for missing or legacy setting values.
-  function toMainConfig(settings, otherSitesAllowed) {
+  function toMainConfig(settings, otherSitesAllowed, embeddingSiteExcluded = false) {
     return {
       settingsReady: true,
       enabled: !!settings.enabled,
@@ -123,6 +125,7 @@ const YTAPSettings = (() => {
       applyToTwitch: !!settings.applyToTwitch,
       applyToKick: !!settings.applyToKick,
       applyToOtherSites: otherSitesAllowed,
+      embeddingSiteExcluded,
       applyToEmbedded: settings.applyToEmbedded !== false,
       applyToPlaylists: !!settings.applyToPlaylists,
       stopInsteadOfPause: !!settings.stopInsteadOfPause,
@@ -212,6 +215,7 @@ const YTAPPlaybackPolicy = (() => {
     if (page.platform === "other") return {
       armed: !!config.applyToOtherSites, reason: "other-site",
     };
+    if (page.embedded && config.embeddingSiteExcluded) return { armed: false, reason: "site-exception" };
     if (page.platform === "twitch") return {
       armed: !!config.applyToTwitch, reason: "twitch",
     };
@@ -658,6 +662,7 @@ const YTAPPlaybackDiagnostics = Object.freeze({
           `navigationFinishes=${window.navigationFinishes}`, `navigationFinishMs=${window.navigationFinishMs ?? "unknown"}`,
           `configUpdates=${window.configUpdates}`,
           `waiting=${window.waiting}`, `stalled=${window.stalled}`, `errors=${window.errors}`,
+          `frameSamples=${window.frameSamples}`, `frameStatus=${window.frameStatus}`,
           `tracingAvailable=${window.start.tracing === true}`, `eventsObserved=${window.events > 0}`);
       } catch {}
     }
@@ -667,6 +672,7 @@ const YTAPPlaybackDiagnostics = Object.freeze({
       active = null;
       if (timer !== null) clearTimeout(timer);
       timer = null;
+      if (previous) stopFrames(previous);
       observer?.disconnect();
       observer = null;
       for (const restore of restores.splice(0).reverse()) restore();
@@ -678,6 +684,70 @@ const YTAPPlaybackDiagnostics = Object.freeze({
       if (!active || active.video !== video) return null;
       if (now() - active.at >= 5000 || !video.isConnected) { reset(video.isConnected ? "expired" : "disconnected"); return null; }
       return active;
+    }
+
+    function stopFrames(window) {
+      window.framesCancelled = true;
+      for (const handle of window.frameTimers.splice(0)) clearTimeout(handle);
+      if (window.frameHandle !== null) {
+        try { window.video.cancelVideoFrameCallback(window.frameHandle); } catch {}
+        window.frameHandle = null;
+      }
+    }
+
+    function requestFrame(window) {
+      if (active !== window || window.framesCancelled || !current(window.video) || window.frameHandle !== null || window.frameSamples >= 3) return;
+      try {
+        window.frameHandle = window.video.requestVideoFrameCallback((_callbackAt, metadata) => {
+          if (active !== window || window.framesCancelled || !current(window.video)) return;
+          window.frameHandle = null;
+          try {
+            const at = now();
+            const number = value => Number.isFinite(value) ? Math.round(value) : "unknown";
+            const count = value => Number.isSafeInteger(value) && value >= 0 ? value : "unknown";
+            let quality;
+            try { quality = window.video.getVideoPlaybackQuality?.(); } catch {}
+            const currentTime = window.video.currentTime;
+            const playbackRate = window.video.playbackRate;
+            const { mediaTime, expectedDisplayTime, processingDuration, presentedFrames } = metadata || {};
+            // The shared media timeline is not a measurement of the audio device clock.
+            const hidden = readContext(window.video).hidden;
+            const intentAt = window.start.intentAt;
+            const intentAge = Number.isFinite(intentAt) ? window.nativeAt - intentAt : NaN;
+            window.frameSamples++;
+            window.frameStatus = "observed";
+            emit("YouTube frame sample", `sample=${window.frameSamples}`,
+              `nativeToCallbackMs=${number(at - window.nativeAt)}`,
+              `intentToNativeMs=${Number.isFinite(intentAt) && intentAt > 0 && intentAge >= 0 && intentAge <= 5000 ? number(intentAge) : "unknown"}`,
+              `nativeToPlayingMs=${number(window.playingAt - window.nativeAt)}`,
+              `mediaClockMinusFrameMs=${Number.isFinite(mediaTime) && Number.isFinite(currentTime) ? number((currentTime - mediaTime) * 1000) : "unknown"}`,
+              `callbackLateMs=${Number.isFinite(expectedDisplayTime) ? number(at - expectedDisplayTime) : "unknown"}`,
+              `decoderMs=${Number.isFinite(processingDuration) ? number(processingDuration * 1000) : "unknown"}`,
+              `totalFrames=${count(quality?.totalVideoFrames)}`, `droppedFrames=${count(quality?.droppedVideoFrames)}`,
+              `presentedFrames=${count(presentedFrames)}`, `hidden=${typeof hidden === "boolean" ? hidden : "unknown"}`,
+              `playbackRate=${Number.isFinite(playbackRate) ? playbackRate : "unknown"}`, ...snapshot(window.video));
+          } catch { window.frameStatus = "error"; }
+        });
+      } catch { window.frameStatus = "error"; }
+    }
+
+    function observeFrames(window) {
+      if (window.framesStarted || window.nativeAt === null) return;
+      window.framesStarted = true;
+      window.playingAt = now();
+      try {
+        if (typeof window.video.requestVideoFrameCallback !== "function" || typeof window.video.cancelVideoFrameCallback !== "function") {
+          window.frameStatus = "unsupported";
+          return;
+        }
+        window.frameStatus = "pending";
+        requestFrame(window);
+        for (const delay of [1000, 3000]) {
+          const handle = setTimeout(() => requestFrame(window), delay);
+          handle?.unref?.();
+          window.frameTimers.push(handle);
+        }
+      } catch { window.frameStatus = "error"; }
     }
 
     // Keep script locations opaque; never export URLs, function names or stacks.
@@ -736,8 +806,9 @@ const YTAPPlaybackDiagnostics = Object.freeze({
       } catch {}
     }
 
-    function operation(video, name, value) {
+    function operation(video, name, value, owner = active) {
       try {
+        if (active !== owner) return;
         const window = current(video);
         if (!window) return;
         const sourceWrite = ["src-set", "srcObject-set", "setAttribute", "removeAttribute"].includes(name);
@@ -772,18 +843,21 @@ const YTAPPlaybackDiagnostics = Object.freeze({
         waiting: 0, stalled: 0, errors: 0, pendingStart: false, pendingReset: false,
         navigationFinishes: 0, navigationFinishMs: null, configUpdates: 0,
         reportedRestart: false, lastSource: "", actions: { intervention: 0, source: 0, play: 0, visibility: 0 },
+        nativeAt: null, playingAt: null, framesStarted: false, frameSamples: 0,
+        frameStatus: "not-started", frameHandle: null, frameTimers: [], framesCancelled: false,
       };
       active.lastSource = active.start.sourceId;
+      const owner = active;
       const installed = [];
       for (const key of ["load", "pause"]) {
         if (replace(mediaPrototype, key, "value", original => function (...args) {
-          operation(this, key);
+          operation(this, key, undefined, owner);
           return Reflect.apply(original, this, args);
         })) installed.push(key);
       }
       for (const key of ["src", "srcObject"]) {
         if (replace(mediaPrototype, key, "set", original => function (...args) {
-          operation(this, `${key}-set`, args[0]);
+          operation(this, `${key}-set`, args[0], owner);
           return Reflect.apply(original, this, args);
         })) installed.push(key);
       }
@@ -791,7 +865,7 @@ const YTAPPlaybackDiagnostics = Object.freeze({
         if (replace(elementPrototype, key, "value", original => function (...args) {
           // Do not coerce attribute names twice: custom coercion can have effects.
           if (typeof args[0] === "string" && args[0].toLowerCase() === "src") {
-            operation(this, key, key === "setAttribute" ? args[1] : undefined);
+            operation(this, key, key === "setAttribute" ? args[1] : undefined, owner);
           }
           return Reflect.apply(original, this, args);
         })) installed.push(key);
@@ -812,6 +886,12 @@ const YTAPPlaybackDiagnostics = Object.freeze({
 
     return Object.freeze({
       begin(video, initialRequest = false) { try { begin(video, initialRequest); } catch { reset(); } },
+      recordNativePlay(video, at) {
+        try {
+          const window = current(video);
+          if (window && window.nativeAt === null && Number.isFinite(at)) window.nativeAt = at;
+        } catch {}
+      },
       recordPlay(video, decision) {
         try {
           const window = current(video);
@@ -849,12 +929,13 @@ const YTAPPlaybackDiagnostics = Object.freeze({
             window.lastSource = sourceId;
           }
           if (event === "play") { window.playEvents++; window.pendingStart = true; }
-          if (event === "pause") window.pauseEvents++;
+          if (event === "pause") { window.pauseEvents++; stopFrames(window); }
           if (event === "emptied") { window.resets++; window.pendingReset = window.starts > 0; }
           if (event === "waiting") window.waiting++;
           if (event === "stalled") window.stalled++;
           if (event === "error") window.errors++;
           if (event === "playing") {
+            observeFrames(window);
             window.playingEvents++;
             if (window.pendingStart || !window.starts || window.pendingReset) window.starts++;
             window.pendingStart = false;
@@ -1281,7 +1362,7 @@ const YTAPVisibilityPlayback = Object.freeze({
         cancel();
         if (!config.pauseOnHidden) return;
         for (const video of document.querySelectorAll("video")) {
-          if (video.paused || video.isConnected === false || !isMainVideo(video)) continue;
+          if (video.paused || video.isConnected === false || document.pictureInPictureElement === video || !isMainVideo(video)) continue;
           if (sameScope(manualStarts.get(video), scope)) {
             pendingPauses.set(video, { ...scope, source: sourceState(video), expectPause: true });
           }
@@ -1409,6 +1490,9 @@ const YTAPYouTubeChannel = (() => {
       priorBlock: autoplayInterventionRoutes.get(video)?.generation === mediaRouteScope.generation
         && autoplayInterventionRoutes.get(video)?.routeKey === mediaRouteScope.routeKey,
       frame: window.top === window ? "top" : "child", tracing: tracedVideos.has(video),
+      hidden: document.hidden,
+      intentAt: gesture.routeKey === mediaRouteScope.routeKey
+        && Math.max(gesture.lastPlayerAt, gesture.lastPlayControlAt) === gesture.lastAnyAt ? gesture.lastAnyAt : null,
     }),
     snapshot: video => [
       `mediaId=${mediaDebugId(video)}`, `sourceId=${mediaSourceDebugSnapshot(video).sourceId}`,
@@ -1516,7 +1600,6 @@ const YTAPYouTubeChannel = (() => {
   const mediaDebugIds = new WeakMap();
   const mediaSourceDebugStates = new WeakMap();
   let youtubePlayDebugWindows = new WeakMap();
-  const twitchControllerSyncRoutes = new WeakMap();
   const twitchUserStartRetries = new WeakMap();
   const startupHeldVideos = new Set();
   const startupAutoplayVideos = new WeakSet();
@@ -2404,22 +2487,46 @@ const YTAPYouTubeChannel = (() => {
       `layout=${mediaLayoutSize(video)}`, ...youtubeDebugFields(video));
   }
 
-  function startUserRequest(video, args, seq, decision) {
+  function beginYouTubePlayDiagnostics(video) {
+    traceVideoEvents(video);
+    playbackDiagnostics.begin(video, true);
+  }
+
+  function startUserRequest(video, args, seq, decision, enteredAt) {
     markUserStarted(video, `${decision}#${seq}`);
     if (decision === "recent-area-click") gesture.lastInPlayerAreaAt = 0;
     prepareUserPlayback(video);
     if (debug && isYouTubeHost()) {
-      traceVideoEvents(video);
-      playbackDiagnostics.begin(video, true);
+      beginYouTubePlayDiagnostics(video);
     }
+    const nativeAt = debug && isYouTubeHost() ? nowMs() : 0;
+    if (nativeAt) playbackDiagnostics.recordNativePlay(video, nativeAt);
     const promise = originalPlay.apply(video, args);
     if (decision === "recent-area-click" && isTwitchHost()) scheduleTwitchUserStartRetry(video, seq, gesture.lastAnyAt);
     const reason = { "selected-controller": "selected-controller-play", "carryover-gesture": "carryover-controller-play", "user-gesture": "controller-play" }[decision];
-    if (reason && isYouTubeHost()) observeYouTubeManualPlay(video, promise, reason);
+    if (reason && isYouTubeHost()) observeYouTubeManualPlay(video, promise, reason, false, nativeAt, enteredAt);
+    return promise;
+  }
+
+  function delegateAuthorizedPlay(video, args, enteredAt) {
+    restoreStoppedSource(video);
+    // A delegated request consumes any earlier channel autoplay hold.
+    if (isYouTubeHost()) clearAutoplayIntervention(video);
+    const youtubeDebug = debug && isYouTubeHost();
+    const intentAge = youtubeDebug && gesture.lastAnyAt > 0 ? nowMs() - gesture.lastAnyAt : Infinity;
+    const freshPausedRequest = youtubeDebug && video.paused && intentAge >= 0 && intentAge <= MS_YOUTUBE_CONTROLLER_INTENT
+      && Math.max(gesture.lastPlayerAt, gesture.lastPlayControlAt) === gesture.lastAnyAt
+      && youtubePlayDebugWindows.get(video)?.inputAt !== gesture.lastAnyAt;
+    if (freshPausedRequest) beginYouTubePlayDiagnostics(video);
+    const nativeAt = debug && isYouTubeHost() ? nowMs() : 0;
+    if (nativeAt) playbackDiagnostics.recordNativePlay(video, nativeAt);
+    const promise = originalPlay.apply(video, args);
+    if (debug && isYouTubeHost()) observeYouTubeManualPlay(video, promise, "authorized-controller-play", !freshPausedRequest, nativeAt, enteredAt);
     return promise;
   }
 
   HTMLMediaElement.prototype.play = function (...args) {
+    const enteredAt = debug && isYouTubeHost() ? nowMs() : 0;
     if (!(this instanceof HTMLVideoElement)) {
       return originalPlay.apply(this, args);
     }
@@ -2465,16 +2572,11 @@ const YTAPYouTubeChannel = (() => {
       return Promise.reject(youtubeAutoplayDeniedError(this, "stale-content"));
     }
     if (decision === "authorized") {
-      restoreStoppedSource(this);
-      // A delegated request consumes any earlier channel autoplay hold.
-      if (isYouTubeHost()) clearAutoplayIntervention(this);
-      const promise = originalPlay.apply(this, args);
-      if (debug && isYouTubeHost()) observeYouTubeManualPlay(this, promise, "authorized-controller-play", true);
-      return promise;
+      return delegateAuthorizedPlay(this, args, enteredAt);
     }
 
     if (["selected-controller", "carryover-gesture", "recent-area-click", "user-gesture"].includes(decision)) {
-      return startUserRequest(this, args, seq, decision);
+      return startUserRequest(this, args, seq, decision, enteredAt);
     }
 
     return blockVideoRequest.call(this, args, seq, media, source, decision === "deny-carryover");
@@ -2546,15 +2648,11 @@ const YTAPYouTubeChannel = (() => {
       return Promise.reject(youtubeAutoplayDeniedError(this));
     }
 
-    // Do not call Twitch's native media play() for an attempt we intend to
-    // block. Starting and immediately pausing creates an IVS `Playing` listener
-    // that survives the AbortError; enough route changes then produce
-    // MaxListenersExceededWarning even when the rejection itself is consumed.
-    // A resolved acknowledgement keeps the SDK out of its retry path. Genuine
-    // user playback calls originalPlay directly from the gesture path.
+    // Acknowledge the blocked request without native playback or a controller
+    // click. Twitch may retry and mute on rejection; its controls are left to
+    // the user and the user-initiated recovery path.
     if (blockMode === "acknowledge-twitch") {
       pauseBlockedVideo(this, seq);
-      scheduleTwitchPausedUiSync(this);
       flow("play() → TWITCH BLOCK ACKNOWLEDGED", { seq, nativePlaySkipped: true });
       return Promise.resolve();
     }
@@ -2723,51 +2821,14 @@ const YTAPYouTubeChannel = (() => {
   function clickTwitchController(target, reason, detail = {}) {
     if (!target || typeof target.click !== "function") return false;
     try {
-      flow("Twitch controller click", { reason, action: twitchPlaybackControlAction(target), ...detail });
+      flow("Twitch controller click", `reason=${reason}`, `action=${twitchPlaybackControlAction(target) || "unknown"}`,
+        `attempt=${Number.isInteger(detail.attempt) ? detail.attempt : "unknown"}`, `atMs=${Math.round(nowMs())}`);
       target.click();
       return true;
     } catch (error) {
       log("Twitch controller click failed", reason, error?.message || error);
       return false;
     }
-  }
-
-  function scheduleTwitchPausedUiSync(video) {
-    if (!isTwitchHost() || !video) return;
-    const routeKey = currentRouteKey();
-    if (twitchControllerSyncRoutes.get(video) === routeKey) return;
-    twitchControllerSyncRoutes.set(video, routeKey);
-    const scheduledAt = nowMs();
-    const delays = [0, 80, 200, 500];
-
-    const attempt = (index) => {
-      if (twitchControllerSyncRoutes.get(video) !== routeKey) return;
-      if (video.isConnected === false || currentRouteKey() !== routeKey || !state.armed || !video.paused || isUserAllowedVideo(video)) {
-        twitchControllerSyncRoutes.delete(video);
-        return;
-      }
-      // A real gesture owns the next transition; the user-click recovery below
-      // will finish it without racing an automatic controller click.
-      if (gesture.lastAnyAt > scheduledAt) {
-        twitchControllerSyncRoutes.delete(video);
-        return;
-      }
-
-      const control = findTwitchPlaybackControl();
-      if (control && twitchPlaybackControlAction(control) === "pause") {
-        clickTwitchController(control, "sync-paused-ui", { routeKey, attempt: index + 1 });
-        twitchControllerSyncRoutes.delete(video);
-        return;
-      }
-
-      if (index + 1 >= delays.length) {
-        twitchControllerSyncRoutes.delete(video);
-        return;
-      }
-      setTimeout(() => attempt(index + 1), delays[index + 1] - delays[index]);
-    };
-
-    queueMicrotask(() => attempt(0));
   }
 
   function scheduleTwitchUserStartRetry(video, seq, gestureAt) {
@@ -2799,7 +2860,8 @@ const YTAPYouTubeChannel = (() => {
       }
 
       twitchUserStartRetries.delete(video);
-      flow("Twitch user start retry → native play", { seq, routeKey, reason, readyState: video.readyState });
+      flow("Twitch user start retry → native play", `seq=${seq}`, `reason=${reason}`,
+        `readyState=${video.readyState}`, `mediaId=${mediaDebugId(video)}`, `atMs=${Math.round(nowMs())}`);
       prepareUserPlayback(video);
       try {
         playbackDiagnostics.recordAction(video, "play");
@@ -2929,12 +2991,12 @@ const YTAPYouTubeChannel = (() => {
     return false;
   }
 
-  function observeYouTubeManualPlay(video, playPromise, reason, repeated = false) {
+  function observeYouTubeManualPlay(video, playPromise, reason, repeated = false, nativeAt = nowMs(), enteredAt = nativeAt) {
     if (!debug) {
       playPromise?.catch?.(() => {});
       return;
     }
-    const startedAt = nowMs();
+    const startedAt = nativeAt;
     const routeKey = currentRouteKey();
     if (repeated) {
       const window = youtubePlayDebugWindows.get(video);
@@ -2942,7 +3004,7 @@ const YTAPYouTubeChannel = (() => {
       if (!window || window.routeKey !== routeKey || age < 0 || age >= 5000 || window.remaining <= 0) return;
       window.remaining--;
     } else {
-      youtubePlayDebugWindows.set(video, { routeKey, at: startedAt, remaining: 8 });
+      youtubePlayDebugWindows.set(video, { routeKey, at: startedAt, inputAt: gesture.lastAnyAt, remaining: 8 });
     }
     const pointerSeq = gesture.pointerSeq;
     const playSeq = state.playSeq;
@@ -2961,6 +3023,7 @@ const YTAPYouTubeChannel = (() => {
         `mediaId=${mediaDebugId(video)}`, `sourceId=${sourceId}`,
         `settledSourceId=${mediaSourceDebugSnapshot(video).sourceId}`,
         `elapsedMs=${Math.max(0, Math.round(nowMs() - startedAt))}`, `playSeq=${playSeq}`,
+        `nativeAtMs=${Math.round(nativeAt)}`, `requestToNativeMs=${Math.max(0, Math.round(nativeAt - enteredAt))}`,
         ...youtubeDebugFields(video));
     }
     Promise.resolve(playPromise).then(() => report("resolved"), error => report("rejected", error));
@@ -2991,7 +3054,16 @@ const YTAPYouTubeChannel = (() => {
     return { trusted, nonPlayControl, onPlayer, onPlayControl, inPlayerArea, video, genericVideoFocus, intent };
   }
 
-  function traceGesture(e, kind, path, facts) {
+  function inputDebugFields(e, capturedAt) {
+    if (!debug) return [];
+    let eventAt = "unknown";
+    try { const timestamp = e.timeStamp; if (Number.isFinite(timestamp) && timestamp >= 0 && timestamp <= capturedAt) eventAt = timestamp; } catch {}
+    return [`atMs=${Math.round(capturedAt)}`, `eventAtMs=${typeof eventAt === "number" ? Math.round(eventAt) : "unknown"}`,
+      `inputQueueMs=${typeof eventAt === "number" ? Math.round(capturedAt - eventAt) : "unknown"}`,
+      `inputHandlingMs=${Math.max(0, Math.round(nowMs() - capturedAt))}`];
+  }
+
+  function traceGesture(e, kind, path, facts, capturedAt) {
     if (!debug) return;
     const { trusted, nonPlayControl, onPlayer, onPlayControl, inPlayerArea, video } = facts;
     const gesturePath = genericGesturePathSummary(path);
@@ -3013,19 +3085,20 @@ const YTAPYouTubeChannel = (() => {
       `onPlayer=${onPlayer}`, `onPlayControl=${onPlayControl}`, `inPlayerArea=${inPlayerArea}`,
       `overVideoRect=${pointerGeometry.overVideoRect}`, `target=${String(e.target?.tagName || "none").toLowerCase()}`,
       `path=${gesturePath.path}`, `mediaId=${mediaDebugId(video)}`, `trusted=${trusted}`,
-      `playLike=${gesturePath.playLike}`, `nonPlayLike=${gesturePath.nonPlayLike}`);
+      `playLike=${gesturePath.playLike}`, `nonPlayLike=${gesturePath.nonPlayLike}`, ...inputDebugFields(e, capturedAt));
     if (trusted && isYouTubeHost() && kind === "pointerdown" && !nonPlayControl && !inPlayerArea && pointerGeometry.overVideoRect === true) {
       logYouTubeUnmatchedPointer(e, path);
     }
   }
 
   function recordGesture(e, kind) {
+    const capturedAt = debug ? nowMs() : 0;
     syncDedicatedRoute(`gesture:${kind}`);
     const t = nowMs();
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
     const facts = observeGesture(e, kind, path);
     const { intent, inPlayerArea, video } = facts;
-    if (!intent.accepted) { traceGesture(e, kind, path, facts); return; }
+    if (!intent.accepted) { traceGesture(e, kind, path, facts, capturedAt); return; }
     if (debug && kind === "keydown") gesture.debugKeySeq++;
     let youtubeNavigationVideoId = "";
     pendingYouTubePlay = null;
@@ -3053,7 +3126,7 @@ const YTAPYouTubeChannel = (() => {
       }
     }
 
-    traceGesture(e, kind, path, facts);
+    traceGesture(e, kind, path, facts, capturedAt);
     if (youtubeNavigationVideoId) dispatchGestureSignal({ youtubeNavigationVideoId });
   }
 
@@ -3081,6 +3154,7 @@ const YTAPYouTubeChannel = (() => {
   // records permission; only controllerless fallback profiles may start media.
   window.addEventListener("click", (e) => {
     if (!e || e.isTrusted !== true) return;
+    const capturedAt = debug ? nowMs() : 0;
     if (debug) gesture.debugClickSeq++;
     syncDedicatedRoute("gesture:click");
     visibilityPlayback.cancel();
@@ -3099,7 +3173,8 @@ const YTAPYouTubeChannel = (() => {
     const profile = profileForInput(path);
     if (profile.inputMode === "delegate") {
       gesture.lastInPlayerAreaAt = 0;
-      log("YouTube controls: delegated click", `profile=${profile.id}`, `mediaId=${mediaDebugId(targetVideo)}`);
+      log("YouTube controls: delegated click", `profile=${profile.id}`, `mediaId=${mediaDebugId(targetVideo)}`,
+        `pointerSeq=${gesture.pointerSeq}`, ...inputDebugFields(e, capturedAt));
       return;
     }
     scheduleControllerPlayFallback(targetVideo, e, path, t);

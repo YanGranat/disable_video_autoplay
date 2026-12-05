@@ -22,9 +22,11 @@ test("installed extension preserves media and settings contracts in Chromium", {
   try {
     context = await chromium.launchPersistentContext(profile, {
       channel: "chromium", headless: process.env.YTAP_HEADED !== "1",
-      ignoreDefaultArgs: ["--disable-extensions"],
+      ignoreDefaultArgs: ["--disable-extensions", "--disable-blink-features=AutomationControlled"],
+      // Keep exact CSS-pixel assertions independent of native display scaling.
       args: [`--disable-extensions-except=${extensionRoot}`, `--load-extension=${extensionRoot}`,
-        "--autoplay-policy=no-user-gesture-required", "--enable-automation"],
+        "--autoplay-policy=no-user-gesture-required", "--enable-automation", "--force-device-scale-factor=1",
+        "--disable-sync", "--disable-signin"],
     });
     const isExtensionWorker = worker => worker.url().startsWith("chrome-extension://")
       && worker.url().endsWith("/background.js");
@@ -36,6 +38,7 @@ test("installed extension preserves media and settings contracts in Chromium", {
     const cdp = await context.newCDPSession(page);
     const command = await cdp.send("Browser.getBrowserCommandLine");
     assert.ok(!command.arguments.some(arg => arg.includes("AutomationControlled")));
+    assert.ok(command.arguments.includes("--disable-sync"));
     const origin = `http://127.0.0.1:${server.address().port}`;
 
     async function prepare(url = origin) {
@@ -156,6 +159,91 @@ test("installed extension preserves media and settings contracts in Chromium", {
       }
       await frame.locator("#play").click();
       await frame.waitForFunction(() => !document.getElementById("media").paused);
+    });
+
+    await t.test("the saved top-level exception follows dedicated players across real frame origins", async () => {
+      await prepare();
+      const bytes = await page.locator("video").evaluate(async video => [...new Uint8Array(await (await fetch(video.currentSrc)).arrayBuffer())]);
+      const parent = "https://viewer.example/";
+      const players = ["https://www.youtube.com/embed/example", "https://player.twitch.tv/embed", "https://player.kick.com/embed"];
+      await context.route(parent, route => route.fulfill({ contentType: "text/html", body: '<!doctype html><title>Embed fixture</title>' }));
+      for (const url of players) await context.route(url + "**", route => {
+        if (route.request().url().endsWith("?media")) return route.fulfill({ contentType: "video/webm", body: Buffer.from(bytes) });
+        return route.fulfill({ contentType: "text/html", body: `<!doctype html>
+          <video id="media" class="html5-main-video" src="?media" preload="auto" muted loop style="width:320px;height:180px"></video>
+          <script>
+            window.playingCount = 0;
+            const video = document.getElementById("media");
+            video.addEventListener("playing", () => window.playingCount++);
+            video.addEventListener("loadeddata", () => video.play().catch(() => {}).finally(() => { window.attempted = true; }), {once:true});
+          </script>` });
+      });
+      try {
+        for (const excluded of [false, true]) {
+          await worker.evaluate(exclude => chrome.storage.sync.set({ enabled: true, applyToYouTube: true, applyToEmbedded: true,
+            applyToKick: true, applyToTwitch: true, applyToOtherSites: false, siteExclusions: exclude ? ["viewer.example"] : [] }), excluded);
+          await page.goto(parent);
+          const frames = players.map(url => page.waitForEvent("framenavigated", { predicate: frame => frame.url() === url }));
+          await page.evaluate(urls => {
+            for (const url of urls) {
+              const frame = document.createElement("iframe");
+              frame.src = url;
+              document.body.append(frame);
+            }
+          }, players);
+          for (const frame of await Promise.all(frames)) {
+            await frame.waitForFunction(() => window.attempted === true);
+            const video = frame.locator("video");
+            assert.equal(await video.evaluate(v => v.paused), !excluded, frame.url());
+            if (excluded) await frame.waitForFunction(() => window.playingCount > 0);
+            else if (!frame.url().includes("kick.com")) assert.equal(await frame.evaluate(() => window.playingCount), 0, frame.url());
+          }
+        }
+      } finally {
+        for (const url of players) await context.unroute(url + "**");
+        await context.unroute(parent);
+        await worker.evaluate(() => chrome.storage.sync.set({ siteExclusions: [], applyToTwitch: false, applyToKick: false }));
+      }
+    });
+
+    await t.test("the visibility handler leaves a native Picture-in-Picture video playing", async (pipTest) => {
+      if (!await page.evaluate(() => document.pictureInPictureEnabled)) {
+        pipTest.skip("Native picture-in-picture is unavailable in this Chromium run");
+        return;
+      }
+      await prepare();
+      await worker.evaluate(() => chrome.storage.sync.set({ pauseOnHidden: true, resumeOnVisible: true, ignoreMiniplayer: false }));
+      try {
+        await page.bringToFront();
+        await page.locator("#play").click();
+        await page.waitForFunction(() => !document.getElementById("media").paused);
+        await page.evaluate(() => {
+          const button = document.createElement("button");
+          button.id = "pip";
+          button.textContent = "Picture-in-Picture";
+          button.onclick = () => document.getElementById("media").requestPictureInPicture().catch(error => { window.pipError = error.name; });
+          document.body.append(button);
+        });
+        await page.locator("#pip").click();
+        await page.waitForFunction(() => document.pictureInPictureElement || window.pipError);
+        assert.equal(await page.evaluate(() => window.pipError || document.pictureInPictureElement?.id), "media");
+        // Chromium can report the opener as visible while the floating window
+        // is active. Exercise the hide branch with the native PiP element intact.
+        const runHiddenHandler = () => {
+          Object.defineProperty(document, "hidden", { value: true, configurable: true });
+          try {
+            document.dispatchEvent(new Event("visibilitychange"));
+            return document.getElementById("media").paused;
+          } finally {
+            Reflect.deleteProperty(document, "hidden");
+          }
+        };
+        assert.equal(await page.evaluate(runHiddenHandler), false);
+        await page.evaluate(async () => { await document.exitPictureInPicture(); });
+        assert.equal(await page.evaluate(runHiddenHandler), true, "non-floating video must still pause");
+      } finally {
+        await worker.evaluate(() => chrome.storage.sync.set({ pauseOnHidden: false, resumeOnVisible: false, ignoreMiniplayer: true }));
+      }
     });
 
     await t.test("unlabelled player-specific Play controls work without authorizing Close", async () => {
@@ -286,6 +374,70 @@ test("installed extension preserves media and settings contracts in Chromium", {
         await ui.close();
         await context.unroute("https://www.youtube.com/**");
         await worker.evaluate(() => chrome.storage.sync.set({ allowlist: [], debug: false }));
+      }
+    });
+
+    await t.test("YouTube frame diagnostics stay bounded across native Play, Pause and resume", async () => {
+      await context.route("https://www.youtube.com/**", route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
+        <title>Playback timing fixture</title><div id="movie_player" class="html5-video-player">
+        <video id="media" class="html5-main-video" muted loop style="width:320px;height:180px"></video>
+        <button id="play" class="ytp-play-button" aria-label="Play">Play</button>
+        <button id="pause" aria-label="Pause">Pause</button></div><script>
+          const video = document.getElementById('media');
+          document.getElementById('movie_player').getVideoData = () => ({ video_id: 'example' });
+          window.timingFixture = { play: 0, playing: 0, requests: 0, pending: new Set() };
+          for (const type of ['play', 'playing']) video.addEventListener(type, () => window.timingFixture[type]++);
+          const request = video.requestVideoFrameCallback;
+          const cancel = video.cancelVideoFrameCallback;
+          video.requestVideoFrameCallback = function(callback) {
+            window.timingFixture.requests++;
+            const id = request.call(this, (now, metadata) => { window.timingFixture.pending.delete(id); callback(now, metadata); });
+            window.timingFixture.pending.add(id); return id;
+          };
+          video.cancelVideoFrameCallback = function(id) { window.timingFixture.pending.delete(id); return cancel.call(this, id); };
+          document.getElementById('pause').onclick = () => video.pause();
+        </script>` }));
+      const messages = [];
+      const errors = [];
+      const collect = message => { if (message.text().includes("[YT-AP")) messages.push(message.text()); };
+      const collectError = error => errors.push(error.message);
+      page.on("console", collect);
+      page.on("pageerror", collectError);
+      try {
+        await worker.evaluate(() => chrome.storage.sync.set({ enabled: true, applyToYouTube: true, allowlist: [], debug: true }));
+        await prepare("https://www.youtube.com/watch?v=example");
+        assert.equal(await page.evaluate(() => document.getElementById("media").play().then(() => "allowed", error => error.name)), "NotAllowedError");
+        assert.equal(await page.evaluate(() => window.timingFixture.play), 0);
+        const originalSource = await page.locator("video").evaluate(video => video.currentSrc);
+        const thirdFrame = page.waitForEvent("console", { predicate: message => message.text().includes("YouTube frame sample sample=3") });
+        await page.locator("#play").click();
+        await thirdFrame;
+        const first = messages.filter(message => message.includes("YouTube frame sample"));
+        assert.equal(first.length, 3);
+        assert.match(first[0], /nativeToCallbackMs=\d+.*intentToNativeMs=\d+.*nativeToPlayingMs=\d+/);
+        assert.match(first[0], /mediaClockMinusFrameMs=-?\d+.*callbackLateMs=-?\d+.*decoderMs=(?:\d+|unknown).*totalFrames=\d+/);
+        assert.ok(messages.some(message => /delegated click.*atMs=\d+.*inputQueueMs=\d+/.test(message)));
+        await page.locator("#pause").click();
+        const resumedFrame = page.waitForEvent("console", { predicate: message => message.text().includes("YouTube frame sample sample=1") });
+        await page.locator("#play").click();
+        await resumedFrame;
+        await worker.evaluate(() => chrome.storage.sync.set({ debug: false }));
+        await page.waitForTimeout(1200);
+        assert.equal(messages.filter(message => message.includes("YouTube frame sample")).length, 4);
+        const observed = await page.evaluate(() => ({ play: window.timingFixture.play, requests: window.timingFixture.requests,
+          pending: window.timingFixture.pending.size, paused: document.getElementById("media").paused }));
+        assert.deepEqual(observed, { play: 2, requests: 4, pending: 0, paused: false });
+        assert.equal(await page.locator("video").evaluate(video => video.currentSrc), originalSource);
+        await page.locator("#pause").click();
+        await page.locator("#play").click();
+        await page.waitForFunction(() => window.timingFixture.play === 3);
+        assert.equal(await page.evaluate(() => window.timingFixture.requests), 4, "Debug off must not collect frames on the next manual start");
+        assert.deepEqual(errors, []);
+      } finally {
+        page.off("console", collect);
+        page.off("pageerror", collectError);
+        await context.unroute("https://www.youtube.com/**");
+        await worker.evaluate(() => chrome.storage.sync.set({ debug: false }));
       }
     });
 

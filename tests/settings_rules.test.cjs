@@ -1,10 +1,24 @@
 const assert = require("node:assert/strict");
+const { renderDomainParser } = require("../scripts/build.cjs");
 const vm = require("node:vm");
 const { test } = require("node:test");
 const { runScripts } = require("./load_scripts.cjs");
 const context = vm.createContext({ URL });
 runScripts(context, ["vendor/domain-parser.js", "core/site-context.js", "core/settings.js", "core/site-rules.js"]);
 const settings = vm.runInContext("({ ...YTAPSettings, ...YTAPSiteRules })", context);
+
+test("the generated domain parser initializes once on the first parse", () => {
+  const sandbox = vm.createContext({ initializations: 0 });
+  const source = renderDomainParser("initializations++; exports.parse = (host, options) => [host, options];",
+    "Fixture license", "0.0.0");
+  vm.runInContext(source, sandbox);
+  assert.equal(sandbox.initializations, 0);
+  const parser = vm.runInContext("YTAPDomainParser", sandbox);
+  const options = { allowPrivateDomains: true };
+  assert.deepEqual(Array.from(parser.parse("site.example", options)), ["site.example", options]);
+  parser.parse("other.example", options);
+  assert.equal(sandbox.initializations, 1);
+});
 
 test("site collections validate each input once and retain independent domain membership", () => {
   vm.runInContext(`

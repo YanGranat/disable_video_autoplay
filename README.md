@@ -10,12 +10,12 @@ A Chrome extension that blocks video autoplay on YouTube, Twitch, Kick, and othe
 
 - Separate autoplay switches for YouTube, Twitch, and Kick.
 - Block autoplay on other websites globally or only on selected sites. Manage website rules directly in the popup.
-- Exclude individual websites from general blocking. Website rules also cover subdomains; YouTube, Twitch, and Kick use their dedicated switches.
+- Exclude individual websites and their subdomains. These exceptions also cover embedded YouTube, Twitch, and Kick players on those sites.
 - Allow autoplay for selected YouTube channels, with support for channel handles and channel URLs.
 - Configure YouTube Shorts, channel-page players, mobile pages, and embedded videos separately. Miniplayer and picture-in-picture playback can be left alone.
 - Allow YouTube playlists to continue automatically while keeping manually selected videos paused, or block playlist auto-next too.
 - Use standard pause behavior or an optional stop mode that also attempts to stop buffering. Audio elements are not blocked.
-- Optionally pause video when its tab is hidden and resume it when the tab becomes visible again.
+- Optionally pause video when its tab is hidden and resume it when the tab becomes visible again. A video in picture-in-picture keeps playing.
 
 The popup provides platform switches, channel exceptions, current-site controls, and the full website rule list. Advanced settings include additional playback and tab preferences. Settings are saved through Chrome Sync.
 

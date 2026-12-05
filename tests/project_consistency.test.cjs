@@ -41,7 +41,9 @@ assert.deepEqual(
 );
 assert.equal(defaults.debug, false, "debug diagnostics must remain opt-in by default");
 assert.deepEqual(Object.keys(model.mainDefaults).sort(), ["settingsReady", ...model.mainKeys].sort());
-for (const key of model.mainKeys) assert.equal(model.mainDefaults[key], defaults[key]);
+for (const key of model.mainKeys.filter(key => key !== "embeddingSiteExcluded")) assert.equal(model.mainDefaults[key], defaults[key]);
+assert.equal(model.mainDefaults.embeddingSiteExcluded, false, "derived scope must start without an exception");
+assert.equal(Object.hasOwn(defaults, "embeddingSiteExcluded"), false, "derived scope must not be persisted");
 assert.equal(model.mainDefaults.settingsReady, false, "MAIN must wait for persisted settings");
 
 // A test must load the same dependency graph as the browser, in each world.

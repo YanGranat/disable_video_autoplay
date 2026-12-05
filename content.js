@@ -57,8 +57,13 @@ function isCurrentSiteInLibrary() {
     .some((site) => siteMatchesHostname(host, site));
 }
 
-function shouldApplyToOtherSite() {
-  return YTAPSiteRules.otherSiteRule(settings, getSiteScopeHostname()).blocked;
+function playbackConfig(data) {
+  const otherSite = isOtherSite();
+  const dedicatedEmbed = !otherSite && isEmbeddedContext();
+  const siteRule = otherSite || (dedicatedEmbed && data.siteExclusions?.length)
+    ? YTAPSiteRules.otherSiteRule(data, getSiteScopeHostname())
+    : null;
+  return YTAPSettings.toMainConfig(data, siteRule?.blocked ?? false, dedicatedEmbed && siteRule?.source === "exclusion");
 }
 
 function consumeYouTubeNavigationIntent() {
@@ -113,13 +118,13 @@ function classifyManualPlaylistRoute(navKey, source, routeChanged) {
   return manualRoute;
 }
 
-function sendConfig() {
+function sendConfig(config) {
   configDelivered = true;
   window.dispatchEvent(
     new CustomEvent("ytap-config", {
       detail: {
         ...(settings.debug ? { extensionVersion: EXTENSION_VERSION } : {}),
-        ...YTAPSettings.toMainConfig(settings, shouldApplyToOtherSite()),
+        ...config,
       },
     })
   );
@@ -292,7 +297,8 @@ async function onNavigate(source) {
   }
   if (navKey !== currentNavKey()) return onNavigate(source);
   settings = loadedSettings;
-  sendConfig();
+  const config = playbackConfig(settings);
+  sendConfig(config);
 
   const manualPlaylistRoute = classifyManualPlaylistRoute(navKey, source, lastClassifiedKey !== navKey);
   lastClassifiedKey = navKey;
@@ -317,7 +323,7 @@ async function onNavigate(source) {
   });
 
   const coverage = YTAPPlaybackPolicy.coverage(
-    YTAPSettings.toMainConfig(settings, shouldApplyToOtherSite()),
+    config,
     pageContext.coverageFacts(manualPlaylistRoute)
   );
   if (!coverage.armed) {
@@ -343,9 +349,9 @@ async function onNavigate(source) {
   await applyChannelException(navId, !settingsRefresh);
 }
 
-function currentCoverage(data) {
+function currentCoverage(config) {
   return YTAPPlaybackPolicy.coverage(
-    YTAPSettings.toMainConfig(data, YTAPSiteRules.otherSiteRule(data, getSiteScopeHostname()).blocked),
+    config,
     pageContext.coverageFacts(manualPlaylistRouteKey === currentNavKey())
   );
 }
@@ -435,14 +441,15 @@ YTAPSettingsStore.subscribe((changes, areaName) => {
 
   log("storage.onChanged", `keys=${keys.join(",")}`);
 
-  const previousCoverage = currentCoverage(settings);
+  const previousCoverage = currentCoverage(playbackConfig(settings));
   for (const k of keys) {
     settings[k] = changes[k].newValue ?? DEFAULTS[k];
   }
   settingsRevision += 1;
 
-  sendConfig();
-  const nextCoverage = currentCoverage(settings);
+  const config = playbackConfig(settings);
+  sendConfig(config);
+  const nextCoverage = currentCoverage(config);
   if (previousCoverage.armed !== nextCoverage.armed || previousCoverage.reason !== nextCoverage.reason
     || (isYouTubeHost() && keys.includes("allowlist"))) {
     onNavigate("storage-change").catch((e) => info("onNavigate error:", e?.message || e));
