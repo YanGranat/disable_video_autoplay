@@ -1,6 +1,6 @@
 # Privacy Policy (Disable video autoplay)
 
-Last updated: 2026-11-16
+Last updated: 2026-12-05
 
 ## Summary
 
@@ -36,7 +36,7 @@ If Chrome Sync is enabled in your browser, these settings may be synced by Chrom
 
 `siteLibrary` contains only website hostnames that the user explicitly adds for selective autoplay blocking.
 
-`siteExclusions` contains hostnames where autoplay blocking is disabled, including under global coverage. Channel entries use `allowlist`. These preferences are not sent to the developer or visited websites; Chrome may synchronize them as described above.
+`siteExclusions` contains hostnames where autoplay blocking is disabled, including under global coverage. Channel entries use `allowlist`. The extension does not send these lists to the developer or visited websites. Chrome may synchronize them as described above.
 
 ## Information processed in the browser
 
@@ -64,7 +64,7 @@ Turn off Enabled in the popup to stop autoplay blocking. To stop extension page 
 
 ## Page integration
 
-The page-event bridge between execution worlds exposes playback flags to page scripts. The extension version is included only while debug logging is enabled. Page scripts can also send bridge commands; this bridge is a compatibility mechanism, not a security boundary. Stored channel exceptions and website rules are not sent to the MAIN world.
+The page-event bridge between execution worlds exposes playback flags and decisions for the current page to its scripts. These can indicate whether a website rule applies or an exception allows the current YouTube video to autoplay. The extension version is included only while debug logging is enabled. Page scripts can also send bridge commands; this bridge is a compatibility mechanism, not a security boundary. The bridge does not send the saved website or channel lists.
 
 ## Limited use
 
