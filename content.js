@@ -118,12 +118,13 @@ function classifyManualPlaylistRoute(navKey, source, routeChanged) {
   return manualRoute;
 }
 
-function sendConfig(config) {
+function sendConfig(config, channelPolicyChanged = false) {
   configDelivered = true;
   window.dispatchEvent(
     new CustomEvent("ytap-config", {
       detail: {
         ...(settings.debug ? { extensionVersion: EXTENSION_VERSION } : {}),
+        ...(channelPolicyChanged ? { channelPolicyChanged } : {}),
         ...config,
       },
     })
@@ -195,6 +196,17 @@ function getChannelFromDom() { return getChannelKeysFromDom()[0] || null; }
 function isChannelAllowed(channel, allowlist) {
   return allowlist.includes(channel) || getChannelKeysFromDom().some((key) => allowlist.includes(key));
 }
+
+// Answer only for this document's current watch video; never share saved rules.
+window.addEventListener("ytap-watch-channel-query", (event) => {
+  const { videoId } = event.detail || {};
+  if (!isWatchPage() || !settings.enabled || contextInvalidated || !videoId || videoId !== currentYouTubeVideoId()) return;
+  const allowlist = settings.allowlist;
+  if (!allowlist?.length) return;
+  const owners = getChannelKeysFromDom();
+  const decision = !owners.length ? "pending" : owners.some((owner) => allowlist.includes(owner)) ? "allow" : "block";
+  window.dispatchEvent(new CustomEvent("ytap-watch-channel-decision", { detail: { videoId, decision } }));
+});
 
 function getChannelFromUrl() {
   if (!isYouTubeHost()) return null;
@@ -343,9 +355,7 @@ async function onNavigate(source) {
     log("Playlist: explicit navigation or matching manual selection → keep autopause");
   }
 
-  // Channel coverage is reconciled now; only navigation may release held autoplay.
-  flow("onNavigate → sendArm", "in scope");
-  sendArm();
+  // Resolve known exceptions before arming so an already delegated Play is not interrupted.
   await applyChannelException(navId, !settingsRefresh);
 }
 
@@ -365,6 +375,7 @@ function allowChannelPlayback(resumeOnNavigation) {
 async function applyChannelException(navId, resumeOnNavigation) {
   const allowlist = (settings.allowlist || []).map(normalizeChannel).filter(Boolean);
   if (allowlist.length === 0) {
+    sendArm();
     flow("onNavigate → staying paused", "allowlist empty");
     return;
   }
@@ -374,10 +385,11 @@ async function applyChannelException(navId, resumeOnNavigation) {
     flow("onNavigate channel immediate", immediateChannel, "allowlisted:", allowlist.includes(immediateChannel));
     if (isChannelAllowed(immediateChannel, allowlist)) {
       allowChannelPlayback(resumeOnNavigation);
-    }
+    } else sendArm();
     return;
   }
 
+  sendArm();
   let ch = null;
   try {
     ch = await waitForChannel(navId);
@@ -448,10 +460,11 @@ YTAPSettingsStore.subscribe((changes, areaName) => {
   settingsRevision += 1;
 
   const config = playbackConfig(settings);
-  sendConfig(config);
   const nextCoverage = currentCoverage(config);
-  if (previousCoverage.armed !== nextCoverage.armed || previousCoverage.reason !== nextCoverage.reason
-    || (isYouTubeHost() && keys.includes("allowlist"))) {
+  const channelPolicyChanged = isYouTubeHost() && (keys.includes("allowlist")
+    || previousCoverage.armed !== nextCoverage.armed || previousCoverage.reason !== nextCoverage.reason);
+  sendConfig(config, channelPolicyChanged);
+  if (previousCoverage.armed !== nextCoverage.armed || previousCoverage.reason !== nextCoverage.reason || channelPolicyChanged) {
     onNavigate("storage-change").catch((e) => info("onNavigate error:", e?.message || e));
   }
 });

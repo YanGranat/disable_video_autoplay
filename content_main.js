@@ -151,6 +151,11 @@
   const startupHeldVideos = new Set();
   const startupAutoplayVideos = new WeakSet();
   const startupPlayRequests = [];
+  // One short hold per watch navigation, only while the channel owner is unknown.
+  const WATCH_CHANNEL_OWNER_WAIT_MS = 350;
+  let watchChannelQuery = null;
+  let watchChannelHold = null;
+  let watchChannelHoldNav = -1;
   const mediaEvidence = YTAPMediaEvidence.create({ now: nowMs, replacementMs: MS_AUDIO_TRANSPORT_REPLACEMENT });
   let mediaRouteScope = { routeKey: "", generation: 0 };
   let youtubeNavigationPhase = "unknown";
@@ -711,6 +716,7 @@
   }
 
   function resetForNavigation(reason, nextRouteKey = currentRouteKey()) {
+    cancelWatchChannelHold("navigation");
     resolveManualYouTubePlaylistRoute(nextRouteKey);
     rememberPausedYouTubeVideoCarryover();
     resetMediaRouteScope(nextRouteKey, reason);
@@ -1072,6 +1078,75 @@
     return promise;
   }
 
+  function readWatchChannelPolicy() {
+    if (watchChannelQuery) return "block";
+    const query = { videoId: currentYouTubeVideoId(), decision: "block" };
+    watchChannelQuery = query;
+    try { window.dispatchEvent(new CustomEvent("ytap-watch-channel-query", { detail: { videoId: query.videoId } })); }
+    finally { watchChannelQuery = null; }
+    return query.decision;
+  }
+
+  function takeWatchChannelHold() {
+    const hold = watchChannelHold;
+    watchChannelHold = null;
+    if (hold) clearTimeout(hold.timer);
+    return hold;
+  }
+
+  function cancelWatchChannelHold(reason) {
+    const hold = takeWatchChannelHold();
+    if (!hold) return;
+    flow("watch channel Play hold canceled", `reason=${reason}`, `mediaId=${hold.media.mediaId}`);
+    hold.reject(new DOMException("The playback request was superseded.", "AbortError"));
+  }
+
+  function settleWatchChannelHold(trigger, expired = false) {
+    const hold = watchChannelHold;
+    if (!hold) return false;
+    const { video, args, enteredAt, seq, media, source } = hold;
+    if (state.navSeq !== hold.navSeq || currentRouteKey() !== hold.routeKey || video.isConnected === false
+      || !isMainVideo(video) || !cfg.enabled || !shouldArmForUrl() || youtubeContentState(video) !== "current") {
+      cancelWatchChannelHold("owner-changed");
+      return true;
+    }
+    const policy = readWatchChannelPolicy();
+    if (policy === "pending" && !expired) return false;
+    takeWatchChannelHold();
+    flow("watch channel Play settled", `trigger=${trigger}`, `decision=${policy === "allow" ? "allow" : "block"}`,
+      `mediaId=${media.mediaId}`, `waitMs=${Math.round(nowMs() - hold.at)}`);
+    if (policy === "allow") {
+      setArmed(false, "watch-channel-exception");
+      hold.resolve(video.paused ? delegateAuthorizedPlay(video, args, enteredAt) : undefined);
+    } else {
+      hold.resolve(blockVideoRequest.call(video, args, seq, media, source, false));
+    }
+    return true;
+  }
+
+  function tryWatchChannelAutoplay(video, args, seq, media, source, enteredAt) {
+    if (watchChannelHold?.video === video) {
+      const { promise } = watchChannelHold;
+      settleWatchChannelHold("repeat-request");
+      return promise;
+    }
+    const policy = readWatchChannelPolicy();
+    if (policy === "allow") {
+      flow("watch channel Play allowed before interception", `mediaId=${media.mediaId}`);
+      setArmed(false, "watch-channel-exception");
+      return delegateAuthorizedPlay(video, args, enteredAt);
+    }
+    if (policy !== "pending" || watchChannelHold || watchChannelHoldNav === state.navSeq) return null;
+
+    watchChannelHoldNav = state.navSeq;
+    const hold = { video, args, seq, media, source, enteredAt, navSeq: state.navSeq, routeKey: currentRouteKey(), at: nowMs() };
+    hold.promise = new Promise((resolve, reject) => Object.assign(hold, { resolve, reject }));
+    hold.timer = setTimeout(() => settleWatchChannelHold("deadline", true), WATCH_CHANNEL_OWNER_WAIT_MS);
+    watchChannelHold = hold;
+    flow("watch channel Play held for owner", `mediaId=${media.mediaId}`, `maxWaitMs=${WATCH_CHANNEL_OWNER_WAIT_MS}`);
+    return hold.promise;
+  }
+
   HTMLMediaElement.prototype.play = function (...args) {
     const enteredAt = debug && isYouTubeHost() ? nowMs() : 0;
     if (!(this instanceof HTMLVideoElement)) {
@@ -1109,6 +1184,14 @@
     consumePendingVideoIntent(this, `late-video-play#${seq}`);
     const facts = playRequestFacts(this, pausedCarryover, t);
     const decision = YTAPPlaybackPolicy.playRequest(facts);
+    if (decision === "block" && cfg.settingsReady && isYouTubeHost() && location.pathname === "/watch"
+      && facts.contentState === "current" && this.paused) {
+      const result = tryWatchChannelAutoplay(this, args, seq, media, source, enteredAt);
+      if (result) {
+        tracePlayRequest(this, seq, media, source, facts, "watch-channel-gate");
+        return result;
+      }
+    }
     tracePlayRequest(this, seq, media, source, facts, decision);
     if (decision === "deny-stale") {
       if (facts.userIntent) {
@@ -1123,6 +1206,7 @@
     }
 
     if (["selected-controller", "carryover-gesture", "recent-area-click", "user-gesture"].includes(decision)) {
+      if (watchChannelHold?.video === this) cancelWatchChannelHold("manual-play");
       return startUserRequest(this, args, seq, decision, enteredAt);
     }
 
@@ -1646,6 +1730,7 @@
     const facts = observeGesture(e, kind, path);
     const { intent, inPlayerArea, video } = facts;
     if (!intent.accepted) { traceGesture(e, kind, path, facts, capturedAt); return; }
+    if (watchChannelHold && intent.player) cancelWatchChannelHold("player-input");
     if (debug && kind === "keydown") gesture.debugKeySeq++;
     let youtubeNavigationVideoId = "";
     pendingYouTubePlay = null;
@@ -1751,6 +1836,12 @@
   // Commands from ISOLATED world
   // ---------------------------------------------------------------------------
 
+  window.addEventListener("ytap-watch-channel-decision", ({ detail }) => {
+    if (watchChannelQuery && watchChannelQuery.videoId === detail?.videoId) {
+      watchChannelQuery.decision = detail.decision;
+    }
+  });
+
   function settleStartupHeldVideos(keepBlocked) {
     const videos = Array.from(startupHeldVideos);
     startupHeldVideos.clear();
@@ -1806,6 +1897,13 @@
     }
   }
 
+  function updatePlaybackFlags(detail) {
+    for (const key of YTAPSettings.mainKeys) {
+      if (typeof detail[key] === "boolean") cfg[key] = detail[key];
+    }
+    if (detail.channelPolicyChanged) cancelWatchChannelHold("settings");
+  }
+
   window.addEventListener("ytap-config", (ev) => {
     const detail = ev?.detail || {};
     const becameReady = !cfg.settingsReady && detail.settingsReady === true;
@@ -1827,9 +1925,7 @@
       settingsReady: detail.settingsReady,
     });
 
-    for (const key of YTAPSettings.mainKeys) {
-      if (typeof detail[key] === "boolean") cfg[key] = detail[key];
-    }
+    updatePlaybackFlags(detail);
     if (!cfg.enabled || !cfg.pauseOnHidden || !cfg.resumeOnVisible || !shouldArmForUrl()) {
       visibilityPlayback.cancel();
     }
@@ -1887,6 +1983,7 @@
 
   window.addEventListener("ytap-resume", () => {
     flow("ytap-resume");
+    if (settleWatchChannelHold("channel-owner-resolved")) return;
     const v = findMainVideo();
     if (isUserAllowedVideo(v)) {
       flow("channel autoplay release skipped", "reason=user-controlled");

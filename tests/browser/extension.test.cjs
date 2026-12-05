@@ -275,6 +275,117 @@ test("installed extension preserves media and settings contracts in Chromium", {
       assert.equal(await page.locator("video").evaluate(video => video.paused), false);
     });
 
+    await t.test("channel exceptions release the original watch request without authorizing stale or unknown owners", async () => {
+      const pattern = "https://www.youtube.com/**";
+      const fixtureRoute = route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
+        <title>Watch navigation fixture</title>
+        <ytd-watch-flexy><div id="movie_player" class="html5-video-player">
+          <video id="media" class="html5-main-video" controls muted loop style="width:320px;height:180px"></video>
+          <button id="play" class="ytp-play-button" aria-label="Play">Play</button></div><ytd-video-owner-renderer></ytd-video-owner-renderer></ytd-watch-flexy>
+        <script>
+          const watch = document.querySelector('ytd-watch-flexy');
+          const owner = watch.querySelector('ytd-video-owner-renderer');
+          const video = document.querySelector('video');
+          const player = document.getElementById('movie_player');
+          let active = null;
+          window.fixture = {
+            navigate(id, notify = true) {
+              video.pause();
+              owner.replaceChildren();
+              if (id) {
+                watch.setAttribute('video-id', id);
+                player.getVideoData = () => ({ video_id: id });
+              }
+              history.pushState({}, '', id ? '/watch?v=' + id : '/feed/subscriptions');
+              if (notify) window.dispatchEvent(new Event('yt-navigate-start'));
+            },
+            exposeOwner(handle, notify = true) {
+              const link = document.createElement('a');
+              link.href = '/@' + handle;
+              owner.replaceChildren(link);
+              if (notify) window.dispatchEvent(new Event('yt-navigate-finish'));
+            },
+            start(retry = false) {
+              const request = active = { outcome: 'pending', plays: 0, sameRequest: false };
+              const first = video.play();
+              first.then(() => request.outcome = 'allowed', error => request.outcome = error.name);
+              if (retry) {
+                const second = video.play();
+                request.sameRequest = second === first;
+                second.catch(() => {});
+              }
+            },
+            snapshot() { return { ...active, paused: video.paused, time: video.currentTime }; },
+          };
+          video.addEventListener('play', () => { if (active) active.plays++; });
+        </script>` });
+      await context.route(pattern, fixtureRoute);
+      const inspect = async expression => {
+        const result = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: false });
+        assert.equal(result.exceptionDetails, undefined);
+        return result.result.value;
+      };
+      async function waitForOutcome() {
+        for (let n = 0; n < 40; n++) {
+          const current = await inspect("fixture.snapshot()");
+          if (current.outcome !== "pending") return current;
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.fail("the watch request never settled");
+      }
+      try {
+        await worker.evaluate(() => chrome.storage.sync.set({ enabled: true, applyToYouTube: true,
+          allowlist: ["/@fixture-allowed"], pauseOnHidden: false, debug: false }));
+        await prepare("https://www.youtube.com/feed/subscriptions");
+        await inspect(`fixture.navigate('late'); fixture.start(true);`);
+        const waiting = await inspect("fixture.snapshot()");
+        assert.equal(waiting.outcome, "pending", "unresolved allowlist owner must not reject the original Play immediately");
+        assert.equal(waiting.paused, true);
+        assert.equal(waiting.plays, 0);
+        assert.equal(waiting.sameRequest, true, "duplicate calls share the pending playback request");
+
+        await inspect("fixture.exposeOwner('fixture-allowed')");
+        const released = await waitForOutcome();
+        assert.equal(released.outcome, "allowed", "late owner metadata releases the same original Play promise");
+        assert.equal(released.paused, false);
+        assert.equal(released.plays, 1);
+
+        await inspect("fixture.navigate('other'); fixture.start(); fixture.exposeOwner('fixture-other')");
+        assert.equal((await waitForOutcome()).outcome, "NotAllowedError");
+        assert.equal((await inspect("fixture.snapshot()")).plays, 0);
+
+        await inspect("fixture.navigate('unknown'); fixture.start()");
+        assert.equal((await waitForOutcome()).outcome, "NotAllowedError", "unknown channels remain blocked after the deadline");
+        assert.equal((await inspect("fixture.snapshot()")).plays, 0);
+
+        await inspect("fixture.navigate('abandoned'); fixture.start(); fixture.navigate('destination', false); fixture.exposeOwner('fixture-allowed', false)");
+        assert.equal((await waitForOutcome()).outcome, "AbortError");
+        assert.equal((await inspect("fixture.snapshot()")).plays, 0, "a later watched video cannot inherit the pending request");
+
+        await inspect("fixture.navigate('pending-settings'); fixture.start()");
+        assert.equal((await inspect("fixture.snapshot()")).outcome, "pending");
+        await worker.evaluate(() => chrome.storage.sync.set({ allowlist: ["/@fixture-next"] }));
+        assert.equal((await waitForOutcome()).outcome, "AbortError", "a settings change cancels the old autoplay request");
+        await inspect("fixture.exposeOwner('fixture-next')");
+        assert.equal((await inspect("fixture.snapshot()")).paused, true);
+
+        await inspect("fixture.navigate('manual'); fixture.start()");
+        await page.locator("#play").click();
+        const manual = await waitForOutcome();
+        assert.equal(manual.outcome, "AbortError", "genuine Play supersedes the pending autoplay");
+        await page.waitForFunction(() => window.fixture.snapshot().plays === 1 && !window.fixture.snapshot().paused);
+
+        const direct = await inspect(`(() => {
+          fixture.navigate('known'); fixture.exposeOwner('fixture-next'); fixture.start();
+          return fixture.snapshot();
+        })()`);
+        assert.equal(direct.paused, false, "known exceptions delegate Play before the navigation refresh");
+        assert.equal((await waitForOutcome()).outcome, "allowed");
+      } finally {
+        await context.unroute(pattern, fixtureRoute);
+      }
+    });
+
     await t.test("settings in another tab never start a paused channel video", async () => {
       await context.route("https://www.youtube.com/**", route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
         <title>Channel playback fixture</title>
