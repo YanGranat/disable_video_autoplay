@@ -44,10 +44,24 @@ class PackageTests(unittest.TestCase):
             package.build(ROOT, output)
         self.assertEqual(output.read_bytes(), b"existing-content")
 
+    def test_stylesheet_line_endings_do_not_change_the_archive(self):
+        root = self.fixture("popup.html")
+        (root / "popup.html").write_text('<link rel="stylesheet" href="style.css">', encoding="utf-8")
+        stylesheet = root / "style.css"
+        source = b".item {\n  display: block;\n}\n"
+        first, second = self.work / "lf.zip", self.work / "crlf.zip"
+        stylesheet.write_bytes(source)
+        package.build(root, first)
+        stylesheet.write_bytes(source.replace(b"\n", b"\r\n"))
+        package.build(root, second)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        with zipfile.ZipFile(second) as archive:
+            self.assertEqual(archive.read("style.css"), source)
+
     def fixture(self, popup):
         root = self.work / "fixture"
         root.mkdir()
-        manifest = {"icons": {}, "action": {"default_icon": {}, "default_popup": popup},
+        manifest = {"version": "0.0.1", "icons": {}, "action": {"default_icon": {}, "default_popup": popup},
                     "options_ui": {"page": "options.html"}, "background": {"service_worker": "background.js"},
                     "content_scripts": []}
         (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")

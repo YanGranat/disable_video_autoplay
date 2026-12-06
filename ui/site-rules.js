@@ -17,6 +17,11 @@ function createSiteRulesView({ translate, reload, safeAction }) {
   const keys = ["siteLibrary", "siteExclusions"];
   const entries = data => [...new Set(keys.flatMap(key => normalizeSiteLibrary(data[key])))].sort();
 
+  function descendantRules(data, site) {
+    return JSON.stringify(keys.map(key => normalizeSiteLibrary(data[key])
+      .filter(rule => rule !== site && siteMatchesHostname(rule, site))));
+  }
+
   function render(data) {
     settings = data;
     const nextLanguage = document.documentElement.lang;
@@ -145,7 +150,7 @@ function createSiteRulesView({ translate, reload, safeAction }) {
     const next = await YTAPSettingsStore.updateSites(data => {
       const present = keys.filter(key => normalizeSiteLibrary(data[key]).includes(site));
       if (!present.length) return null;
-      entry = { site, keys: present };
+      entry = { site, keys: present, descendants: descendantRules(data, site) };
       return Object.fromEntries(keys.map(key => [key, normalizeSiteLibrary(data[key]).filter(rule => rule !== site)]));
     });
     if (next === null) return;
@@ -164,7 +169,7 @@ function createSiteRulesView({ translate, reload, safeAction }) {
     try {
       const next = await YTAPSettingsStore.updateSites(data => {
         if (entries(data).includes(entry.site)) return null;
-        if (entries(data).some(rule => siteMatchesHostname(rule, entry.site))) {
+        if (descendantRules(data, entry.site) !== entry.descendants) {
           throw Object.assign(new Error("Related rules changed"), { code: "SITE_RULE_CHANGED" });
         }
         return Object.fromEntries(entry.keys.map(key => [key, normalizeSiteLibrary([...normalizeSiteLibrary(data[key]), entry.site])]));

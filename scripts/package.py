@@ -54,7 +54,7 @@ def build(root, output):
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name in names:
             data = (root / name).read_bytes()
-            if Path(name).suffix in (".js", ".html", ".json", ".md", ".txt") or name == "LICENSE":
+            if Path(name).suffix in (".js", ".css", ".html", ".json", ".md", ".txt") or name == "LICENSE":
                 data = data.replace(b"\r\n", b"\n")
             entry = zipfile.ZipInfo(name, date_time=(2000, 1, 1, 0, 0, 0))
             entry.create_system = 0

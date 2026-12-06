@@ -225,16 +225,24 @@ test("a settings evaluation does not consume the next navigation's channel relea
   assert.equal(h.commands.filter(item => item.type === "ytap-resume").length, 1);
 });
 
-test("a delayed initial read cannot overwrite a newer unrelated setting", async () => {
+test("startup waits for complete settings when an unrelated change precedes the first read", async () => {
   const initial = deferred();
+  const refreshed = deferred();
   let reads = 0;
   const h = createHarness({ search: "?v=one", settingsProvider: () => reads++ === 0
-    ? initial.promise : { debug: true } });
+    ? initial.promise : refreshed.promise });
   h.changeSettings({ debug: true });
-  initial.resolve({ debug: false });
+  assert.deepEqual(h.commands, [], "a partial storage event must not settle startup playback");
+  initial.resolve({ enabled: false, debug: false });
   await settle();
-  assert.equal(h.commands.filter(({ type }) => type === "ytap-config").at(-1).detail.debug, true);
-  assert.equal(reads, 2);
+  assert.equal(reads, 2, "a settings change invalidates the pending read");
+  assert.deepEqual(h.commands, [], "the superseded snapshot must not settle playback either");
+  refreshed.resolve({ enabled: false, debug: true });
+  await settle();
+  assert.deepEqual(h.commands.map(({ type }) => type), ["ytap-config", "ytap-disarm"]);
+  assert.equal(h.commands[0].detail.settingsReady, true);
+  assert.equal(h.commands[0].detail.enabled, false);
+  assert.equal(h.commands[0].detail.debug, true);
 });
 
 test("isolated navigation preserves scope, channel ownership and the newest settings read", async () => {

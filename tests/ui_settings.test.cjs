@@ -670,6 +670,30 @@ for (const surface of ["popup", "options"]) {
     assert.deepEqual(stored.siteExclusions, ["video.example"]);
     assert.match(ui.elements.get("siteLibraryStatus").textContent, /already in your library/);
   });
+
+  test(`${surface} undo restores a parent rule when its saved subdomain is unchanged`, async () => {
+    const stored = { siteExclusions: ["example.com", "video.example.com"] };
+    const ui = await createHarness(surface, stored);
+    const button = siteRow(ui, "example.com").lastElementChild;
+    await button.listeners.get("click")[0]({ currentTarget: button, target: button });
+    assert.deepEqual(stored.siteExclusions, ["video.example.com"]);
+    await ui.click("siteUndoBtn");
+    assert.deepEqual(stored.siteExclusions, ["example.com", "video.example.com"]);
+    assert.ok(siteRow(ui, "example.com"));
+  });
+
+  test(`${surface} undo does not override a subdomain edited after its parent was removed`, async () => {
+    const stored = { siteLibrary: ["video.example.com"], siteExclusions: ["example.com"] };
+    const ui = await createHarness(surface, stored);
+    const button = siteRow(ui, "example.com").lastElementChild;
+    await button.listeners.get("click")[0]({ currentTarget: button, target: button });
+    const second = await createHarness(surface, stored);
+    await setSiteBlocked(second, "video.example.com", false);
+    await ui.click("siteUndoBtn");
+    assert.deepEqual(stored.siteLibrary, []);
+    assert.deepEqual(stored.siteExclusions, ["video.example.com"]);
+    assert.match(ui.elements.get("siteLibraryStatus").textContent, /have changed/);
+  });
 }
 
 for (const [inputId, addId, statusId, key, listId, filterId, undoId] of [

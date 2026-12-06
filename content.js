@@ -451,14 +451,17 @@ YTAPSettingsStore.subscribe((changes, areaName) => {
   const keys = Object.keys(changes || {}).filter(key => Object.hasOwn(DEFAULTS, key));
   if (keys.length === 0) return;
 
+  settingsRevision += 1;
+  // A change event is only a delta. Let the pending read get a full snapshot
+  // before signaling that the initial playback configuration is ready.
+  if (!configDelivered) return;
+
   log("storage.onChanged", `keys=${keys.join(",")}`);
 
   const previousCoverage = currentCoverage(playbackConfig(settings));
   for (const k of keys) {
     settings[k] = changes[k].newValue ?? DEFAULTS[k];
   }
-  settingsRevision += 1;
-
   const config = playbackConfig(settings);
   const nextCoverage = currentCoverage(config);
   const channelPolicyChanged = isYouTubeHost() && (keys.includes("allowlist")
