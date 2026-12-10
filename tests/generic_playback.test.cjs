@@ -15,6 +15,75 @@ test("independent player contexts retain their own media prototype and permissio
   assert.equal(replacement.paused, true);
 });
 
+function unlabelledController(video, candidates = [video]) {
+  const node = (tagName, nested = []) => ({
+    ...fakePlayerOverlay(), tagName, className: "", querySelectorAll: () => nested,
+  });
+  const target = node("PJSDIV");
+  const layer = node("PJSDIV");
+  const owner = node("DIV", candidates);
+  owner.contains = value => [target, layer, ...candidates].includes(value);
+  const event = (type, options = {}) => ({
+    ...trustedExternalControlEvent(type, target, [target, layer, owner]), clientX: 120, clientY: 100, ...options,
+  });
+  return { event, owner, target };
+}
+
+test("an unlabelled controller can start its own video on the first user input", async () => {
+  for (const hadAutoplay of [false, true]) {
+    const f = createHarness({ hostname: "video.example" });
+    if (hadAutoplay) await requestPlayback(f.video);
+    assert.equal(f.video.paused, true);
+    const priorCalls = f.video.playCalls;
+    const control = unlabelledController(f.video);
+    f.advanceTime(25);
+    f.windowTarget.dispatchEvent(control.event("pointerdown"));
+    await requestPlayback(f.video);
+    assert.equal(f.video.paused, false, "a manual controller request must not become autoplay");
+    assert.equal(f.video.playCalls, priorCalls + 1);
+  }
+});
+
+test("unlabelled controller input does not play by itself or authorize another media element", async () => {
+  const f = createHarness({ hostname: "video.example" });
+  const neighbor = f.createVideo();
+  await requestPlayback(f.video);
+  const control = unlabelledController(f.video);
+  f.advanceTime(25);
+  f.windowTarget.dispatchEvent(control.event("pointerdown"));
+  f.windowTarget.dispatchEvent(control.event("click"));
+  await requestPlayback(neighbor);
+  assert.equal(neighbor.paused, true);
+  const before = f.video.playCalls;
+  await new Promise(resolve => setTimeout(resolve, 425));
+  assert.equal(f.video.playCalls, before, "unlabelled control must never trigger extension Play");
+  assert.equal(f.video.paused, true);
+});
+
+test("unlabelled controller grants expire and require a trusted, unambiguous local video", async () => {
+  for (const kind of ["synthetic", "modified", "outside", "ambiguous", "expired", "reparented", "other-click", "route"]) {
+    const f = createHarness({ hostname: "video.example" });
+    await requestPlayback(f.video);
+    const control = unlabelledController(f.video, kind === "ambiguous" ? [f.video, f.createVideo()] : [f.video]);
+    f.advanceTime(25);
+    f.windowTarget.dispatchEvent(control.event("click", {
+      isTrusted: kind !== "synthetic", ctrlKey: kind === "modified", clientX: kind === "outside" ? 1500 : 120,
+    }));
+    if (kind === "expired") f.advanceTime(601);
+    if (kind === "reparented") control.owner.contains = value => value === control.target;
+    if (kind === "other-click") {
+      const outsider = { ...fakePlayerOverlay(), tagName: "DIV", className: "" };
+      f.windowTarget.dispatchEvent(trustedExternalControlEvent("click", outsider, [outsider]));
+    }
+    if (kind === "route") {
+      f.location.pathname = "/next";
+      f.location.href = "https://video.example/next";
+    }
+    await requestPlayback(f.video);
+    assert.equal(f.video.paused, true, kind);
+  }
+});
+
 test("generic player recovery, source restoration and visibility scope", async () => {
   const compactExternalControl = createHarness({ hostname: "audio.example", pathname: "/compact-control", debug: true });
   await compactExternalControl.video.play();

@@ -161,6 +161,7 @@
   let youtubeNavigationPhase = "unknown";
   let pendingYouTubeNavigation = { videoId: "", at: 0 };
   let pendingYouTubePlay = null;
+  let genericControllerInput = null;
   let manualYouTubePlaylistRouteKey = "";
   let pausedYouTubeVideoCarryover = { video: null, at: 0 };
   let nextMediaDebugId = 1;
@@ -329,6 +330,7 @@
       state.pausedOnce = false;
       state.playSeq = 0;
     }
+    genericControllerInput = null;
     flow("media route scope reset", {
       source,
       previousRouteKey,
@@ -710,7 +712,10 @@
     const prev = state.armed;
     state.armed = nextArmed;
     if (prev !== state.armed) flow("setArmed", `prev=${prev}`, `next=${nextArmed}`, `reason=${reason}`);
-    if (!state.armed) clearPendingVideoIntent("extension disarmed");
+    if (!state.armed) {
+      clearPendingVideoIntent("extension disarmed");
+      genericControllerInput = null;
+    }
     updateVideoObserver();
     if (state.armed) queueMicrotask(() => scanVideos(document));
   }
@@ -1024,8 +1029,9 @@
       pendingSelection: !!pending && pending.routeKey === currentRouteKey()
         && pendingAge >= 0 && pendingAge <= MS_YOUTUBE_CONTROLLER_INTENT,
       carryoverAllowed: carryover && shouldAllowPausedYouTubeCarryover(video),
-      recentAreaClick: (!isOtherSite() || gesture.lastVideo === video)
-        && gesture.routeKey === currentRouteKey() && delta < MS_CLICK_IN_PLAYER_ALLOW_PLAY,
+      recentAreaClick: consumeGenericControllerInput(video, t)
+        || ((!isOtherSite() || gesture.lastVideo === video)
+          && gesture.routeKey === currentRouteKey() && delta < MS_CLICK_IN_PLAYER_ALLOW_PLAY),
       userIntent: shouldAllowUserPlay(video),
     };
   }
@@ -1317,7 +1323,7 @@
 
   const {
     isOnPlayer, isOnPlayControl, isNonPlayControlPath, isAudioControlPath, profileForInput, profileForPlayback, youtubeContentState, youtubeDiagnosticState, genericGesturePathSummary, clickLooksLikePlaybackIntent,
-    isGenericPlayControlPath, isGenericNonPlayControlPath,
+    isGenericPlayControlPath, isGenericNonPlayControlPath, genericControllerTarget,
     isKickPlayerFocused,
   } = YTAPPlayerDom.create({ document, isTwitchHost, isKickHost, isOtherSite, currentYouTubeVideoId });
 
@@ -1622,6 +1628,28 @@
     return false;
   }
 
+  function rememberGenericControllerInput(e, path, kind) {
+    genericControllerInput = null;
+    if (!state.armed || !cfg.settingsReady || !isOtherSite()
+      || !isPrimaryUnmodifiedNavigationEvent(e, kind)) return false;
+    const target = genericControllerTarget(e, path);
+    if (!target || !isMainVideo(target.video)) return false;
+    const scope = syncMediaRouteScope("controller-input");
+    genericControllerInput = { ...target, scope, at: nowMs() };
+    flow("generic controller input", `kind=${kind}`, `mediaId=${mediaDebugId(target.video)}`);
+    return true;
+  }
+
+  function consumeGenericControllerInput(video, now) {
+    const input = genericControllerInput;
+    if (!input || input.video !== video) return false;
+    genericControllerInput = null;
+    const age = now - input.at;
+    return state.armed && input.scope === mediaRouteScope && input.scope.routeKey === currentRouteKey()
+      && age >= 0 && age < MS_CLICK_IN_PLAYER_ALLOW_PLAY
+      && input.owner.contains(video) && input.owner.contains(input.control);
+  }
+
   function observeYouTubeManualPlay(video, playPromise, reason, repeated = false, nativeAt = nowMs(), enteredAt = nativeAt) {
     if (!debug) {
       playPromise?.catch?.(() => {});
@@ -1730,6 +1758,7 @@
     const facts = observeGesture(e, kind, path);
     const { intent, inPlayerArea, video } = facts;
     if (!intent.accepted) { traceGesture(e, kind, path, facts, capturedAt); return; }
+    rememberGenericControllerInput(e, path, kind);
     if (watchChannelHold && intent.player) cancelWatchChannelHold("player-input");
     if (debug && kind === "keydown") gesture.debugKeySeq++;
     let youtubeNavigationVideoId = "";
@@ -1791,6 +1820,7 @@
     syncDedicatedRoute("gesture:click");
     visibilityPlayback.cancel();
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    if (rememberGenericControllerInput(e, path, "click")) return;
     if (!isClickInPlayerArea(e, path, "click")) {
       pendingYouTubePlay = null;
       return;

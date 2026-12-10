@@ -291,6 +291,35 @@ const YTAPPlayerDom = Object.freeze({
       return typeof target.className === "string" && target.className.split(/\s+/).includes("player-overlay");
     }
 
+    function genericControllerTarget(event, path) {
+      const leaf = path.findIndex(node => node?.nodeType === 1);
+      if (path[leaf]?.tagName !== "PJSDIV" || path[leaf].isContentEditable
+        || isGenericNonPlayControlPath(path)) return null;
+      const { clientX: x, clientY: y } = event;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+
+      // PlayerJS uses unlabelled custom elements for its controller. Walk
+      // only the controller layers and their immediate mounting container.
+      for (let i = leaf; i < path.length; i++) {
+        const owner = path[i];
+        const layer = owner?.tagName === "PJSDIV";
+        if (!layer && owner?.tagName !== "DIV") break;
+        const videos = owner.querySelectorAll?.("video");
+        if (videos?.length > 1) return null;
+        if (videos?.length === 1) {
+          const video = videos[0];
+          const rect = video.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0
+            && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) {
+            return { owner, video, control: path[leaf] };
+          }
+          return null;
+        }
+        if (!layer) break;
+      }
+      return null;
+    }
+
     function genericControlText(node) {
       if (!node || node.nodeType !== 1) return "";
       const values = [
@@ -355,7 +384,7 @@ const YTAPPlayerDom = Object.freeze({
 
     return Object.freeze({
       isOnPlayer, isOnPlayControl, isNonPlayControlPath, isAudioControlPath, profileForInput, profileForPlayback, youtubeContentState, youtubeDiagnosticState, genericGesturePathSummary, clickLooksLikePlaybackIntent,
-      isGenericPlayControlPath, isGenericNonPlayControlPath,
+      isGenericPlayControlPath, isGenericNonPlayControlPath, genericControllerTarget,
       isKickPlayerFocused: (node) => !!node?.closest?.(KICK_PLAYER_CONTAINER),
     });
   },

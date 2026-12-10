@@ -100,6 +100,72 @@ test("installed extension preserves media and settings contracts in Chromium", {
       await page.waitForFunction(() => !document.getElementById("media").paused);
     });
 
+    await t.test("an unlabelled embedded controller delegates Play and Pause without broadening autoplay", async () => {
+      await prepare();
+      const bytes = await page.evaluate(async () => {
+        const response = await fetch(document.getElementById("media").currentSrc);
+        return Array.from(new Uint8Array(await response.arrayBuffer()));
+      });
+      const childUrl = "https://embed.example/video";
+      await context.route(childUrl, route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
+        <div style="position:relative;width:320px;height:180px">
+          <video id="media" muted loop style="width:320px;height:180px"></video>
+          <pjsdiv style="position:absolute;inset:0;display:block"><pjsdiv id="toggle"
+            style="display:block;position:absolute;inset:0"></pjsdiv><pjsdiv id="settings" role="menuitem"
+            style="display:block;position:absolute;right:15px;bottom:15px;width:36px;height:36px"></pjsdiv></pjsdiv>
+        </div>
+        <button id="plain">Continue</button>
+        <video id="other" muted></video>
+        <script>
+          const media = document.getElementById('media');
+          const other = document.getElementById('other');
+          window.controllerRequests = 0;
+          window.pageAttempts = 0;
+          const attempt = video => video.play().catch(() => {});
+          document.getElementById('toggle').onclick = () => {
+            window.controllerRequests++;
+            if (media.paused) { attempt(other); attempt(media); }
+            else media.pause();
+          };
+          for (const control of ['settings', 'plain']) document.getElementById(control).onclick = () => {
+            window.pageAttempts++; attempt(media);
+          };
+        </script>` }));
+      try {
+        const attached = page.waitForEvent("frameattached");
+        await page.evaluate(url => {
+          const iframe = document.createElement("iframe");
+          iframe.width = 455;
+          iframe.height = 340;
+          iframe.src = url;
+          document.body.appendChild(iframe);
+        }, childUrl);
+        const frame = await attached;
+        await frame.waitForURL(childUrl);
+        await frame.evaluate(data => {
+          const url = URL.createObjectURL(new Blob([new Uint8Array(data)], { type: "video/webm" }));
+          document.getElementById("media").src = url;
+          document.getElementById("other").src = url;
+        }, bytes);
+        await frame.waitForFunction(() => document.getElementById("media").readyState >= 3);
+        await frame.evaluate(() => document.getElementById("media").play().catch(() => {}));
+        assert.equal(await frame.locator("#media").evaluate(video => video.paused), true);
+        await frame.locator("#settings").click();
+        await frame.locator("#plain").click();
+        await frame.waitForFunction(() => window.pageAttempts === 2);
+        assert.equal(await frame.locator("#media").evaluate(video => video.paused), true);
+        await frame.locator("#toggle").click();
+        await frame.waitForFunction(() => !document.getElementById("media").paused && document.getElementById("media").currentTime > 0);
+        assert.equal(await frame.locator("#other").evaluate(video => video.paused), true);
+        assert.equal(await frame.evaluate(() => window.controllerRequests), 1);
+        await frame.locator("#toggle").click();
+        await frame.waitForFunction(() => document.getElementById("media").paused);
+        assert.equal(await frame.evaluate(() => window.controllerRequests), 2);
+      } finally {
+        await context.unroute(childUrl);
+      }
+    });
+
     await t.test("a MediaStream remains native and replacing it restores recorded-video blocking", async () => {
       await prepare();
       await page.evaluate(async () => {
