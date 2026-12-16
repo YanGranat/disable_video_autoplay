@@ -329,6 +329,52 @@ test("installed extension preserves media and settings contracts in Chromium", {
       }
     });
 
+    await t.test("Twitch audio controls preserve autoplay blocking and manual pause", async () => {
+      const pattern = "https://www.twitch.tv/**";
+      await context.route(pattern, route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
+        <div data-a-target="player-container">
+          <video id="media" loop muted style="width:320px;height:180px"></video>
+          <button id="play" data-a-target="player-play-pause-button" aria-label="Pause"></button>
+          <button id="sound" data-a-target="player-mute-unmute-button"><svg width="20" height="20"><rect width="20" height="20"/></svg></button>
+        </div>` }));
+      try {
+        await worker.evaluate(() => chrome.storage.sync.set({ enabled: true, applyToTwitch: true }));
+        await prepare("https://www.twitch.tv/channel-a");
+        await page.evaluate(async () => {
+          const media = document.getElementById("media");
+          const play = document.getElementById("play");
+          window.toggleCount = 0;
+          window.playEvents = 0;
+          media.onplay = () => window.playEvents++;
+          document.getElementById("sound").onclick = () => { media.muted = !media.muted; };
+          play.onclick = () => {
+            window.toggleCount++;
+            const start = play.getAttribute("aria-label") === "Play";
+            play.setAttribute("aria-label", start ? "Pause" : "Play");
+            if (start) media.play();
+            else media.pause();
+          };
+          await media.play();
+        });
+        const snapshot = () => page.locator("#media").evaluate(media =>
+          [media.paused, media.muted, window.toggleCount, window.playEvents]);
+        assert.deepEqual(await snapshot(), [true, true, 0, 0]);
+        await page.locator("#sound rect").click();
+        await page.waitForTimeout(300);
+        assert.deepEqual(await snapshot(), [true, false, 0, 0]);
+        await page.locator("#play").click();
+        await page.waitForFunction(() => document.getElementById("media").currentTime > 0);
+        assert.deepEqual(await snapshot(), [false, false, 2, 1]);
+        await page.locator("#play").click();
+        await page.locator("#sound").press("Space");
+        await page.waitForTimeout(300);
+        assert.deepEqual(await snapshot(), [true, true, 3, 1]);
+      } finally {
+        await context.unroute(pattern);
+        await worker.evaluate(() => chrome.storage.sync.set({ applyToTwitch: false }));
+      }
+    });
+
     await t.test("protection activation preserves manually started playback", async () => {
       await worker.evaluate(() => chrome.storage.sync.set({ enabled: false }));
       await page.goto(origin);

@@ -1452,7 +1452,7 @@
     const candidates = document.querySelectorAll?.(
       "[data-a-target='player-container'] button, .video-player button, .video-player__container button"
     );
-    return Array.from(candidates || []).find((node) => twitchPlaybackControlAction(node)) || null;
+    return Array.from(candidates || []).find((node) => isOnPlayControl([node]) && twitchPlaybackControlAction(node)) || null;
   }
 
   function clickTwitchController(target, reason, detail = {}) {
@@ -1542,6 +1542,7 @@
 
   function scheduleControllerPlayFallback(video, e, path, gestureAt) {
     if (isYouTubeHost() || !shouldArmForUrl() || !video?.paused) return;
+    if (isTwitchHost() && isUserAllowedVideo(video)) return;
     if (!hasAutoplayIntervention(video)) {
       flow("controller fallback skipped", "extension did not block autoplay for this video");
       return;
@@ -1744,7 +1745,7 @@
       `onPlayer=${onPlayer}`, `onPlayControl=${onPlayControl}`, `inPlayerArea=${inPlayerArea}`,
       `overVideoRect=${pointerGeometry.overVideoRect}`, `target=${String(e.target?.tagName || "none").toLowerCase()}`,
       `path=${gesturePath.path}`, `mediaId=${mediaDebugId(video)}`, `trusted=${trusted}`,
-      `playLike=${gesturePath.playLike}`, `nonPlayLike=${gesturePath.nonPlayLike}`, ...inputDebugFields(e, capturedAt));
+      `playLike=${gesturePath.playLike}`, `nonPlayLike=${nonPlayControl || gesturePath.nonPlayLike}`, ...inputDebugFields(e, capturedAt));
     if (trusted && isYouTubeHost() && kind === "pointerdown" && !nonPlayControl && !inPlayerArea && pointerGeometry.overVideoRect === true) {
       logYouTubeUnmatchedPointer(e, path);
     }
@@ -1821,6 +1822,7 @@
     visibilityPlayback.cancel();
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
     if (rememberGenericControllerInput(e, path, "click")) return;
+    if (isTwitchHost() && isAudioControlPath(path)) releaseAudioRestoration(findMainVideo());
     if (!isClickInPlayerArea(e, path, "click")) {
       pendingYouTubePlay = null;
       return;
@@ -1849,7 +1851,7 @@
       if ([target, document.activeElement].some((node) => node?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(node?.tagName || ""))) return;
       const k = (e.key || "").toLowerCase();
       // Space activates a focused button or link; K remains a media shortcut.
-      if (k === " " && isYouTubeHost() && isNonPlayControlPath(e.composedPath?.() || [target])) {
+      if (k === " " && (isYouTubeHost() || isTwitchHost()) && isNonPlayControlPath(e.composedPath?.() || [target])) {
         if (e.isTrusted === true) pendingYouTubePlay = null;
         return;
       }

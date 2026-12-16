@@ -28,6 +28,91 @@ test("blocked Twitch autoplay does not operate player controls before user input
   assert.equal(clicks, 0, "autoplay blocking must not click the controller's Pause button");
 });
 
+function twitchButton(h, target) {
+  const button = new FakeTwitchControl(h.windowTarget);
+  button.getAttribute = name => name === "data-a-target" ? target : "";
+  const icon = { nodeType: 1, tagName: "path" };
+  return {
+    button,
+    event: type => ({ ...trustedControlEvent(type, button), target: icon, composedPath: () => [icon, button] }),
+  };
+}
+
+test("Twitch toolbar actions cannot authorize a playback request", async () => {
+  for (const target of ["player-mute-unmute-button", "player-settings-button", "player-fullscreen-button", "player-extra-button", ""]) {
+    for (const activation of ["pointerdown", "click", " "]) {
+      const h = createHarness();
+      await h.video.play();
+      assert.equal(h.video.playCalls, 0);
+      const control = twitchButton(h, target);
+      h.advanceTime(20);
+      if (activation === " ") {
+        h.document.activeElement = control.button;
+        h.windowTarget.dispatchEvent({ ...control.event("keydown"), key: " " });
+      } else {
+        h.windowTarget.dispatchEvent(control.event(activation));
+      }
+      await h.video.play();
+      assert.equal(h.video.playCalls, 0, `${target} (${activation}) must not grant Play`);
+    }
+  }
+});
+
+test("Twitch mute preserves the audio choice without triggering Play before or after a manual pause", async () => {
+  const h = createHarness({ debug: true });
+  const play = new FakeTwitchControl(h.windowTarget, "play");
+  const mute = twitchButton(h, "player-mute-unmute-button");
+  h.setTwitchControl(play);
+  let extraClicks = 0;
+  h.windowTarget.addEventListener("click", event => {
+    if (event.target === play) {
+      if (!event.isTrusted) extraClicks++;
+      h.video.play();
+    } else if (event.composedPath().includes(mute.button)) {
+      h.video.muted = !h.video.muted;
+    }
+  });
+  await h.video.play();
+  assert.equal(h.video.paused, true);
+  for (const started of [false, true]) {
+    h.advanceTime(20);
+    h.windowTarget.dispatchEvent(mute.event("pointerdown"));
+    h.windowTarget.dispatchEvent(mute.event("click"));
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(extraClicks, 0, "mute must not trigger controller recovery");
+    assert.equal(h.video.paused, true);
+    assert.equal(h.video.muted, !started);
+    if (!started) {
+      h.windowTarget.dispatchEvent(trustedControlEvent("pointerdown", play));
+      h.windowTarget.dispatchEvent(trustedControlEvent("click", play));
+      assert.equal(h.video.playCalls, 1);
+      assert.equal(h.video.muted, true, "Play must preserve the deliberate mute");
+      h.video.pause();
+    }
+  }
+  assert.match(copiedConsoleText(h.consoleEntries), /kind=pointerdown.*onPlayControl=false inPlayerArea=false.*nonPlayLike=true/);
+});
+
+test("Twitch recovery ends once the user has taken control of the stream", async () => {
+  const h = createHarness();
+  const play = new FakeTwitchControl(h.windowTarget, "play");
+  h.setTwitchControl(play);
+  await h.video.play();
+  h.advanceTime(20);
+  h.windowTarget.dispatchEvent(trustedPlayerPointer(h.video));
+  await h.video.play();
+  assert.equal(h.video.paused, false);
+  h.video.pause();
+  let extraClicks = 0;
+  h.windowTarget.addEventListener("click", event => { if (!event.isTrusted) extraClicks++; });
+  h.advanceTime(20);
+  h.windowTarget.dispatchEvent(trustedPlayerPointer(h.video));
+  h.windowTarget.dispatchEvent(trustedPlayerClick(h.video));
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(extraClicks, 0, "a later user pause no longer belongs to the autoplay blocker");
+  assert.equal(h.video.playCalls, 1);
+});
+
 test("Twitch and Kick controller ownership and route permissions", async () => {
   const { video, windowTarget, location } = createHarness();
   await Promise.resolve();

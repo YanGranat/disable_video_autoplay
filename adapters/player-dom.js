@@ -45,6 +45,7 @@ const YTAPPlayerDom = Object.freeze({
         id: "twitch", blockedPlay: "acknowledge-twitch", inputMode: "fallback",
         isOnPlayer: (path) => isInPlayer(path, TWITCH_PLAYER_SELECTORS),
         isOnPlayControl: isTwitchPlayControl,
+        isNonPlayControl: isTwitchNonPlayControl,
       }),
       kick: Object.freeze({
         id: "kick", blockedPlay: "native-pause", inputMode: "fallback",
@@ -159,26 +160,31 @@ const YTAPPlayerDom = Object.freeze({
           || nodeMatches(node, controls) || node.closest?.(controls.join(", "))));
     }
 
+    function twitchButton(path) {
+      return path.find(node => node?.nodeType === 1 && (node.tagName === "BUTTON"
+        || node.getAttribute?.("role") === "button" || node.classList?.contains("player-controls__control")));
+    }
+
+    function isTwitchPlaybackButton(button) {
+      if (!button?.closest?.(TWITCH_PLAYER_SELECTORS.join(","))) return false;
+      // All toolbar targets start with "player-", including mute and settings.
+      const target = button.getAttribute?.("data-a-target");
+      if (target) return /^player-(play-pause|play|pause)-button$/.test(target);
+      return isGenericPlayControlPath([button]);
+    }
+
     function isTwitchPlayControl(path) {
-      return path.some((n) => {
-        if (!n || n.nodeType !== 1) return false;
-        const isButton =
-          n.tagName === "BUTTON" ||
-          n.getAttribute?.("role") === "button" ||
-          n.classList?.contains("player-controls__control");
-        if (!isButton) return false;
+      return isTwitchPlaybackButton(twitchButton(path));
+    }
 
-        const tgt = (n.getAttribute?.("data-a-target") || "").toLowerCase();
-        const aria = (n.getAttribute?.("aria-label") || "").toLowerCase();
-        const looksLikePlay =
-          tgt.includes("play") ||
-          tgt.includes("pause") ||
-          aria.includes("play") ||
-          aria.includes("pause");
-        if (!looksLikePlay) return false;
+    function isTwitchAudioControl(node) {
+      return /^player-(mute-unmute|volume)(-|$)/.test(node?.getAttribute?.("data-a-target") || "");
+    }
 
-        return !!n.closest?.("[data-a-target='player-container'], .video-player, .video-player__container, .player-root");
-      });
+    function isTwitchNonPlayControl(path) {
+      if (isGenericNonPlayControlPath(path) || path.some(isTwitchAudioControl)) return true;
+      const button = twitchButton(path);
+      return !!button && !isTwitchPlaybackButton(button);
     }
 
     function isKickPlayControl(path) {
@@ -255,7 +261,7 @@ const YTAPPlayerDom = Object.freeze({
     }
 
     function clickLooksLikePlaybackIntent(e, path, video) {
-      if (!video || isGenericNonPlayControlPath(path)) return false;
+      if (!video || isNonPlayControlPath(path)) return false;
       if (isKickHost() && !isOnPlayControl(path) && !isGenericPlayControlPath(path)) {
         // Kick uses icon-only buttons for both Play and other controls. Recognizing
         // their player permits site-owned Play, but does not justify our own retry.
@@ -336,7 +342,8 @@ const YTAPPlayerDom = Object.freeze({
     }
 
     function isAudioControlPath(path) {
-      return path.slice(0, 6).some((node) => /mute|volume/i.test(genericControlText(node)));
+      return (isTwitchHost() && path.some(isTwitchAudioControl))
+        || path.slice(0, 6).some((node) => /mute|volume/i.test(genericControlText(node)));
     }
 
     function isGenericPlayControlPath(path) {

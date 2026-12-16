@@ -1,6 +1,6 @@
 {
   "name": "disable-video-autoplay",
-  "version": "1.3.65",
+  "version": "1.3.66",
   "private": true,
   "engines": {
     "node": ">=24"
